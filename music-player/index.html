@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="olive">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f3f1ed">
+  <title>吗喽音乐 · 本地音乐播放器</title>
+  <link rel="icon" type="image/x-icon" href="favicon.ico">
+  <!-- 提前建好到歌词服务的连接：首次查询省掉 DNS + TLS 握手 -->
+  <link rel="preconnect" href="https://lrclib.net" crossorigin>
+  <link rel="dns-prefetch" href="https://lrclib.net">
+  <link rel="stylesheet" href="css/style.css?v=50">
+  <script>
+    // 首帧之前套用保存的主题，避免先闪一下默认色
+    try {
+      var savedTheme = localStorage.getItem('theme');
+      if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+      var savedBg = localStorage.getItem('themeBg');
+      if (savedBg) document.documentElement.dataset.themeBg = savedBg;
+      var savedFullscreenBg = localStorage.getItem('fullscreenBg');
+      if (savedFullscreenBg) document.documentElement.dataset.fullscreenBg = savedFullscreenBg;
+    } catch (e) { /* ignore */ }
+  </script>
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <div class="sidebar-brand" id="sidebarBrand">
+        <img src="brand/monkey.png" alt="吗喽音乐" draggable="false">
+      </div>
+
+      <nav class="nav" id="nav">
+        <span class="nav-pill" id="navPill" aria-hidden="true"></span>
+        <button class="nav-item active" data-view="albums"><i class="nav-ic" data-icon="album"></i><span>专辑</span></button>
+        <button class="nav-item" data-view="artists"><i class="nav-ic" data-icon="artist"></i><span>歌手</span></button>
+        <button class="nav-item" data-view="songs"><i class="nav-ic" data-icon="songs"></i><span>歌曲</span></button>
+      </nav>
+
+      <div class="sidebar-actions">
+        <button class="nav-item sidebar-disclosure" id="libraryToggle" type="button" aria-expanded="false" aria-controls="libraryPanel">
+          <i class="nav-ic" data-icon="folder"></i><span>音乐库</span><i class="sidebar-chevron" data-icon="chevronDown" data-size="14"></i>
+        </button>
+        <div class="sidebar-panel" id="libraryPanel" hidden>
+          <div class="lib-folder" id="libFolder">未选择文件夹</div>
+          <button class="nav-item library-action" id="pickFolderBtn" type="button">
+            <i class="nav-ic" data-icon="folder"></i><span>选择文件夹</span>
+          </button>
+          <button class="nav-item library-action" id="rescanBtn" type="button">
+            <i class="nav-ic" data-icon="refresh"></i><span>重新扫描</span>
+          </button>
+          <button class="nav-item library-action" id="scanReportBtn" type="button">
+            <i class="nav-ic" data-icon="report"></i><span>扫描详情</span>
+          </button>
+          <label class="online-lyrics-toggle">
+            <input type="checkbox" id="onlineLyricsToggle" checked aria-describedby="onlineLyricsNote">
+            <span>在线歌词</span>
+          </label>
+          <div class="online-lyrics-note" id="onlineLyricsNote">只发送歌名和艺人名，音乐文件不会上传</div>
+          <div class="desktop-only">
+            <label class="online-lyrics-toggle">
+              <input type="checkbox" id="onlineArtistImagesToggle" checked aria-describedby="onlineArtistImagesNote">
+              <span>在线歌手头像</span>
+            </label>
+            <div class="online-lyrics-note" id="onlineArtistImagesNote">只发送歌手名，图片来自网易云音乐</div>
+          </div>
+        </div>
+
+        <button class="nav-item sidebar-disclosure" id="preferencesToggle" type="button" aria-expanded="false" aria-controls="preferencesPanel">
+          <i class="nav-ic" data-icon="sliders"></i><span>个性化</span><i class="sidebar-chevron" data-icon="chevronDown" data-size="14"></i>
+        </button>
+        <div class="sidebar-panel" id="preferencesPanel" hidden>
+          <div class="pref-section">
+            <div class="pref-label">主题色</div>
+            <div class="theme-colors" role="group" aria-label="主题色">
+              <button class="color-chip" data-theme="mist" style="background: #5a6470" title="雾灰蓝" aria-label="雾灰蓝"></button>
+              <button class="color-chip active" data-theme="olive" style="background: #5b6650" title="橄榄绿" aria-label="橄榄绿"></button>
+              <button class="color-chip" data-theme="lavender" style="background: #6b6470" title="薰衣草紫" aria-label="薰衣草紫"></button>
+              <button class="color-chip" data-theme="amber" style="background: #70645a" title="琥珀灰" aria-label="琥珀灰"></button>
+            </div>
+          </div>
+
+          <div class="pref-section">
+            <div class="pref-label">背景模式</div>
+            <div class="pref-toggle" role="group" aria-label="背景模式">
+              <button class="toggle-btn active" data-bg="light">浅色</button>
+              <button class="toggle-btn" data-bg="dark">深色</button>
+            </div>
+          </div>
+
+          <div class="pref-section">
+            <div class="pref-label">全屏背景</div>
+            <div class="pref-toggle" role="group" aria-label="全屏背景">
+              <button class="toggle-btn active" data-fullscreen-bg="blur">模糊</button>
+              <button class="toggle-btn" data-fullscreen-bg="solid">纯色</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="sidebar-foot"><span id="trackCount">0 首歌曲</span></div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-heading" id="topbarHeading">
+          <div class="topbar-title" id="viewTitle">专辑</div>
+          <div class="topbar-kicker" id="viewKicker"></div>
+        </div>
+      </header>
+      <section class="content" id="content"></section>
+    </main>
+
+    <footer class="playerbar">
+      <div class="pb-track" id="pbTrack">
+        <div class="pb-cover" id="pbCover"></div>
+        <div class="pb-meta">
+          <div class="pb-title" id="pbTitle">还没有播放</div>
+          <div class="pb-artist" id="pbArtist">选择一首歌开始</div>
+        </div>
+      </div>
+
+      <div class="pb-center">
+        <div class="pb-controls">
+          <button class="ctrl" id="prevBtn" data-icon="prev" title="上一首"></button>
+          <button class="play-btn" id="playBtn" title="播放"></button>
+          <button class="ctrl" id="nextBtn" data-icon="next" title="下一首"></button>
+        </div>
+        <div class="pb-progress">
+          <span id="curTime">0:00</span>
+          <input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="播放进度">
+          <span id="totalTime">0:00</span>
+        </div>
+      </div>
+
+      <div class="pb-right">
+        <button class="ctrl" id="muteBtn" data-icon="volume" title="静音"></button>
+        <input type="range" id="volume" min="0" max="100" value="80" step="1" aria-label="音量">
+        <button class="ctrl" id="queueBtn" data-icon="queue" title="播放队列"></button>
+        <button class="ctrl" id="expandBtn" data-icon="expand" title="全屏播放页"></button>
+      </div>
+    </footer>
+  </div>
+
+  <div class="drawer-scrim" id="drawerScrim"></div>
+  <aside class="queue-drawer" id="queueDrawer" aria-hidden="true">
+    <div class="qd-head">
+      <span>播放队列</span>
+      <button class="icon-btn" id="queueClose" data-icon="close" title="关闭"></button>
+    </div>
+    <div class="qd-list" id="queueList"></div>
+  </aside>
+
+  <section class="artist-stage" id="artistPip" aria-hidden="true" aria-label="歌手的专辑">
+    <div class="stage-bg" id="artistPipScrim"></div>
+
+    <button class="stage-close" id="pipClose" data-icon="back" title="返回"></button>
+
+    <header class="stage-head">
+      <h2 class="stage-name" id="pipName">—</h2>
+      <div class="stage-sub" id="pipSub"></div>
+    </header>
+
+    <div class="stage-track" id="pipTrack"></div>
+
+    <footer class="stage-foot">
+      <button class="pip-open" id="pipOpenArtist">打开歌手页</button>
+    </footer>
+  </section>
+
+  <div class="nowplaying" id="nowplaying" aria-hidden="true">
+    <div class="np-bg" id="npBg"></div>
+    <div class="np-tint" id="npTint"></div>
+    <div class="np-scrim"></div>
+
+    <div class="np-top">
+      <button class="np-close" id="npClose" data-icon="chevronDown" title="收起"></button>
+      <button class="np-close" id="npQueueTopBtn" data-icon="queue" title="播放队列"></button>
+    </div>
+
+    <div class="np-queue-pop" id="npQueuePop" aria-hidden="true">
+      <div class="np-queue-pop-head">
+        <span>播放队列</span>
+        <button class="icon-btn np-queue-edit" id="npQueueEditBtn" data-icon="edit" title="编辑队列" aria-pressed="false"></button>
+      </div>
+      <div class="np-queue-pop-list" id="npQueuePopList"></div>
+    </div>
+
+    <div class="np-body">
+      <div class="np-left">
+        <div class="np-cover" id="npCover"></div>
+        <div class="np-info">
+          <div class="np-title" id="npTitle">—</div>
+          <div class="np-artist" id="npArtist">—</div>
+          <div class="np-quality" id="npQuality"></div>
+        </div>
+      </div>
+
+      <div class="np-right">
+        <div class="np-lyrics" id="npLyrics">
+          <div class="np-lyrics-inner" id="npLyricsInner"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="np-bottom">
+      <div class="np-progress">
+        <span id="npCurTime">0:00</span>
+        <input type="range" id="npSeek" min="0" max="1000" value="0" step="1" aria-label="播放进度">
+        <span id="npTotalTime">0:00</span>
+      </div>
+      <div class="np-controls">
+        <div class="np-volume" id="npVolumeWrap">
+          <button class="ctrl np-vol-btn" id="npVolumeBtn" data-icon="volume" title="音量" aria-expanded="false"></button>
+          <div class="np-vol-slide" id="npVolSlide" inert>
+            <input type="range" id="npVolume" min="0" max="100" value="80" step="1" aria-label="音量">
+          </div>
+        </div>
+        <button class="ctrl" id="npPrev" data-icon="prev" title="上一首"></button>
+        <button class="play-btn big" id="npPlay" title="播放"></button>
+        <button class="ctrl" id="npNext" data-icon="next" title="下一首"></button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <div class="scan-overlay" id="scanOverlay" hidden>
+    <div class="scan-card">
+      <div class="spinner"></div>
+      <div class="scan-title" id="scanTitle">正在扫描音乐库…</div>
+      <div class="scan-sub" id="scanSub">这可能需要一点时间</div>
+      <div class="scan-bar"><i id="scanBar"></i></div>
+    </div>
+  </div>
+
+  <div class="report-overlay" id="reportOverlay" hidden>
+    <div class="report-card">
+      <div class="report-head">
+        <span>扫描详情</span>
+        <button class="icon-btn" id="reportClose" data-icon="close" title="关闭"></button>
+      </div>
+      <div class="report-body" id="reportBody"></div>
+    </div>
+  </div>
+
+  <!-- 桌面版自绘窗口按钮（浏览器里隐藏） -->
+  <div class="window-controls" id="windowControls">
+    <button class="wc-btn" id="wcMin" data-icon="minimize" data-size="14" title="最小化"></button>
+    <button class="wc-btn" id="wcMax" data-icon="maximize" data-size="14" title="最大化"></button>
+    <button class="wc-btn wc-close" id="wcClose" data-icon="close" data-size="14" title="关闭"></button>
+  </div>
+
+  <script src="js/jsmediatags.min.js"></script>
+  <script src="js/demo.js?v=3"></script>
+  <script src="js/sketch-core.js?v=15"></script>
+  <script src="js/sketch.js?v=15"></script>
+  <script src="js/app.js?v=80"></script>
+</body>
+</html>

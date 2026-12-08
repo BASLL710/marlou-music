@@ -1,0 +1,33 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "liusheng",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "4785",
+        "--bind",
+        "127.0.0.1",
+        "--directory",
+        "music-player"
+      ],
+      "port": 4785
+    },
+    {
+      "name": "malou",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "4790",
+        "--bind",
+        "127.0.0.1",
+        "--directory",
+        "music-player"
+      ],
+      "port": 4790
+    }
+  ]
+}

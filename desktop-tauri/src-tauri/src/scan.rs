@@ -1,0 +1,666 @@
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
+use id3::TagLike;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::read_from_path;
+use lofty::tag::{Accessor, ItemKey};
+use rayon::prelude::*;
+use serde::Serialize;
+use walkdir::WalkDir;
+
+use crate::bass;
+
+static COVERS_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_covers_dir(dir: PathBuf) {
+    let _ = COVERS_DIR.set(dir);
+}
+
+const AUDIO_EXTS: [&str; 11] = [
+    "mp3", "flac", "wav", "m4a", "aac", "ogg", "oga", "opus", "ape", "dsf", "dff",
+];
+const IMAGE_EXTS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "bmp"];
+const COVER_BASE_NAMES: [&str; 6] = ["cover", "folder", "front", "album", "albumart", "artwork"];
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    pub path: String,
+    pub native_path: String,
+    pub name: String,
+    pub dir_path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub year: String,
+    pub track_no: u32,
+    pub disc_no: u32,
+    pub composer: String,
+    pub duration: f64,
+    pub format: String,
+    pub sample_rate: u32,
+    pub bits_per_sample: u32,
+    pub channels: u32,
+    pub cover_key: Option<String>,
+    pub cover_path: Option<String>,
+    pub lyrics: String,
+    pub embedded_lyrics: String,
+    pub needs_convert: bool,
+}
+
+#[derive(Default, Clone)]
+struct FileMeta {
+    title: String,
+    artist: String,
+    album: String,
+    album_artist: String,
+    year: String,
+    track_no: u32,
+    disc_no: u32,
+    composer: String,
+    duration: f64,
+    sample_rate: u32,
+    bits_per_sample: u32,
+    channels: u32,
+    cover_key: Option<String>,
+    embedded_lyrics: String,
+}
+
+fn ext_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_audio(path: &Path) -> bool {
+    AUDIO_EXTS.contains(&ext_lower(path).as_str())
+}
+
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let left: Vec<char> = a.to_lowercase().chars().collect();
+    let right: Vec<char> = b.to_lowercase().chars().collect();
+    let mut li = 0;
+    let mut ri = 0;
+
+    while li < left.len() && ri < right.len() {
+        if left[li].is_ascii_digit() && right[ri].is_ascii_digit() {
+            let mut l_end = li;
+            while l_end < left.len() && left[l_end].is_ascii_digit() { l_end += 1; }
+            let mut r_end = ri;
+            while r_end < right.len() && right[r_end].is_ascii_digit() { r_end += 1; }
+
+            let l_num: u64 = left[li..l_end].iter().collect::<String>().parse().unwrap_or(0);
+            let r_num: u64 = right[ri..r_end].iter().collect::<String>().parse().unwrap_or(0);
+            if l_num != r_num {
+                return l_num.cmp(&r_num);
+            }
+            li = l_end;
+            ri = r_end;
+        } else {
+            if left[li] != right[ri] {
+                return left[li].cmp(&right[ri]);
+            }
+            li += 1;
+            ri += 1;
+        }
+    }
+
+    left.len().cmp(&right.len())
+}
+
+fn find_folder_cover(dir: &Path, cache: &mut HashMap<PathBuf, Option<PathBuf>>) -> Option<PathBuf> {
+    if let Some(cached) = cache.get(dir) {
+        return cached.clone();
+    }
+
+    let mut images: Vec<PathBuf> = Vec::new();
+    let mut preferred: Option<PathBuf> = None;
+
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = ext_lower(&path);
+            if !IMAGE_EXTS.contains(&ext.as_str()) {
+                continue;
+            }
+            let base = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if COVER_BASE_NAMES.contains(&base.as_str()) && preferred.is_none() {
+                preferred = Some(path.clone());
+            }
+            images.push(path);
+        }
+    }
+
+    let found = preferred.or_else(|| images.into_iter().next());
+    cache.insert(dir.to_path_buf(), found.clone());
+    found
+}
+
+fn decode_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+fn unquote(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+struct CueTrack {
+    no: u32,
+    title: String,
+    performer: String,
+}
+
+struct Cue {
+    title: String,
+    performer: String,
+    date: String,
+    tracks: Vec<CueTrack>,
+}
+
+fn parse_cue(text: &str) -> Cue {
+    let mut cue = Cue {
+        title: String::new(),
+        performer: String::new(),
+        date: String::new(),
+        tracks: Vec::new(),
+    };
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        let upper = line.to_ascii_uppercase();
+        if let Some(rest) = upper.strip_prefix("TRACK ") {
+            let no = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            cue.tracks.push(CueTrack { no, title: String::new(), performer: String::new() });
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("TITLE ") {
+            let value = unquote(rest);
+            match cue.tracks.last_mut() {
+                Some(track) => track.title = value,
+                None => cue.title = value,
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("PERFORMER ") {
+            let value = unquote(rest);
+            match cue.tracks.last_mut() {
+                Some(track) => track.performer = value,
+                None => cue.performer = value,
+            }
+            continue;
+        }
+
+        if upper.starts_with("REM DATE ") {
+            cue.date = unquote(line[9..].trim());
+        }
+    }
+
+    cue
+}
+
+fn find_folder_cue<'a>(dir: &Path, cache: &'a mut HashMap<PathBuf, Option<Cue>>) -> Option<&'a Cue> {
+    if !cache.contains_key(dir) {
+        let mut found = None;
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && ext_lower(&path) == "cue" {
+                    if let Ok(bytes) = fs::read(&path) {
+                        found = Some(parse_cue(&decode_text(&bytes)));
+                    }
+                    break;
+                }
+            }
+        }
+        cache.insert(dir.to_path_buf(), found);
+    }
+    cache.get(dir).and_then(|value| value.as_ref())
+}
+
+/* DSF / DFF 里的 ID3v2（lofty 0.20 不支持这两种容器，自己找标签块）。
+   按偏移量流式读取，避免把几百 MB 的 DSD 文件整个读进内存。 */
+fn read_id3_tag<R: Read + Seek>(reader: &mut R) -> Option<id3::Tag> {
+    let mut header = [0u8; 10];
+    reader.read_exact(&mut header).ok()?;
+    if &header[0..3] != b"ID3" {
+        return None;
+    }
+    let size = ((header[6] as usize & 0x7f) << 21)
+        | ((header[7] as usize & 0x7f) << 14)
+        | ((header[8] as usize & 0x7f) << 7)
+        | (header[9] as usize & 0x7f);
+    if size > 16 * 1024 * 1024 {
+        return None;
+    }
+
+    let mut data = vec![0u8; 10 + size];
+    data[..10].copy_from_slice(&header);
+    reader.read_exact(&mut data[10..]).ok()?;
+    id3::Tag::read_from2(std::io::Cursor::new(data)).ok()
+}
+
+fn read_dsd_id3(path: &Path) -> Option<id3::Tag> {
+    let ext = ext_lower(path);
+    if ext != "dsf" && ext != "dff" {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+
+    match ext.as_str() {
+        "dsf" => {
+            let mut header = [0u8; 28];
+            file.read_exact(&mut header).ok()?;
+            if &header[0..4] != b"DSD " {
+                return None;
+            }
+            let offset = u64::from_le_bytes(header[20..28].try_into().ok()?);
+            if offset < 28 {
+                return None;
+            }
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            read_id3_tag(&mut file)
+        }
+        "dff" => {
+            let mut header = [0u8; 12];
+            file.read_exact(&mut header).ok()?;
+            if &header[0..4] != b"FRM8" {
+                return None;
+            }
+            let mut pos = 12u64;
+            loop {
+                let mut chunk = [0u8; 12];
+                file.read_exact(&mut chunk).ok()?;
+                let size = u64::from_be_bytes(chunk[4..12].try_into().ok()?);
+                if &chunk[0..4] == b"ID3 " {
+                    return read_id3_tag(&mut file);
+                }
+                pos = pos.checked_add(12)?.checked_add(size)?.checked_add(size & 1)?;
+                file.seek(SeekFrom::Start(pos)).ok()?;
+            }
+        }
+        _ => None,
+    }
+}
+
+/* 去掉文件夹名前面的日期，例如 "1973.03.01 - The Dark Side Of ..." */
+fn strip_date_prefix(name: &str) -> String {
+    let trimmed = name.trim();
+    if let Some((head, tail)) = trimmed.split_once(" - ") {
+        let head = head.trim();
+        let digits = head.chars().filter(|ch| ch.is_ascii_digit()).count();
+        let has_date_sep = head.contains('.') || head.contains('-') || head.contains('/');
+        if digits >= 4 && has_date_sep && !tail.trim().is_empty() {
+            return tail.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/* 文件名开头的曲目号，用于 CUE 按编号匹配 */
+fn leading_number(name: &str) -> Option<u32> {
+    let mut digits = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            break;
+        } else if ch.is_whitespace() || ch == '-' || ch == '_' || ch == '.' {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    if digits.is_empty() { None } else { digits.parse().ok() }
+}
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/* 读单个文件的标签（并行执行，不碰共享状态；封面写入是幂等的） */
+fn read_meta(file: &Path) -> FileMeta {
+    let mut meta = FileMeta::default();
+
+    if let Ok(tagged) = read_from_path(file) {
+        let properties = tagged.properties();
+        meta.duration = properties.duration().as_secs_f64();
+        meta.sample_rate = properties.sample_rate().unwrap_or(0);
+        meta.bits_per_sample = properties.bit_depth().map(|v| v as u32).unwrap_or(0);
+        meta.channels = properties.channels().map(|v| v as u32).unwrap_or(0);
+
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            meta.title = tag.title().map(|v| v.to_string()).unwrap_or_default();
+            meta.artist = tag.artist().map(|v| v.to_string()).unwrap_or_default();
+            meta.album = tag.album().map(|v| v.to_string()).unwrap_or_default();
+            meta.album_artist = tag.get_string(&ItemKey::AlbumArtist).unwrap_or("").to_string();
+            meta.year = tag.year().map(|v| v.to_string()).unwrap_or_default();
+            meta.track_no = tag.track().unwrap_or(0);
+            meta.disc_no = tag.disk().unwrap_or(0);
+            meta.composer = tag.get_string(&ItemKey::Composer).unwrap_or("").to_string();
+            meta.embedded_lyrics = tag.get_string(&ItemKey::Lyrics).unwrap_or("").to_string();
+
+            if let Some(picture) = tag.pictures().first() {
+                if let Some(dir) = COVERS_DIR.get() {
+                    let data = picture.data();
+                    let ext = match picture.mime_type() {
+                        Some(mime) if mime.as_str().contains("png") => "png",
+                        _ => "jpg",
+                    };
+                    let key = format!("{}.{}", hash_bytes(data), ext);
+                    let path = dir.join(&key);
+                    if !path.exists() {
+                        let _ = fs::write(&path, data);
+                    }
+                    meta.cover_key = Some(key);
+                }
+            }
+        }
+    }
+
+    // DSF / DFF：从容器里找 ID3v2
+    if meta.title.is_empty() || meta.artist.is_empty() || meta.album.is_empty() {
+        if let Some(tag) = read_dsd_id3(file) {
+            if meta.title.is_empty() {
+                meta.title = tag.title().unwrap_or("").to_string();
+            }
+            if meta.artist.is_empty() {
+                meta.artist = tag.artist().unwrap_or("").to_string();
+            }
+            if meta.album.is_empty() {
+                meta.album = tag.album().unwrap_or("").to_string();
+            }
+            if meta.album_artist.is_empty() {
+                meta.album_artist = tag.album_artist().unwrap_or("").to_string();
+            }
+            if meta.year.is_empty() {
+                meta.year = tag.year().map(|value| value.to_string()).unwrap_or_default();
+            }
+            if meta.track_no == 0 {
+                meta.track_no = tag.track().unwrap_or(0);
+            }
+            if meta.cover_key.is_none() {
+                if let Some(picture) = tag.pictures().next() {
+                    if let Some(dir) = COVERS_DIR.get() {
+                        let ext = if picture.mime_type == "image/png" { "png" } else { "jpg" };
+                        let key = format!("{}.{}", hash_bytes(&picture.data), ext);
+                        let path = dir.join(&key);
+                        if !path.exists() {
+                            let _ = fs::write(&path, &picture.data);
+                        }
+                        meta.cover_key = Some(key);
+                    }
+                }
+            }
+        }
+    }
+
+    // 标签里没有时长时，用 BASS 读一次（APE/DSD 常见）
+    if meta.duration <= 0.0 {
+        let probed = bass::duration(&file.to_string_lossy());
+        if probed > 0.0 {
+            meta.duration = probed;
+        }
+    }
+
+    meta
+}
+
+pub fn scan_with_progress<F>(root: &str, progress: F) -> Vec<Track>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    let root_path = PathBuf::from(root);
+    if !root_path.is_dir() {
+        return Vec::new();
+    }
+
+    let mut files: Vec<PathBuf> = WalkDir::new(&root_path)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_file() && is_audio(entry.path()))
+        .map(|entry| entry.into_path())
+        .collect();
+
+    files.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    let total = files.len();
+    if total == 0 {
+        return Vec::new();
+    }
+
+    // 标签读取是主要耗时，按 CPU 核数并行
+    let counter = AtomicUsize::new(0);
+    let metas: Vec<FileMeta> = files
+        .par_iter()
+        .map(|file| {
+            let meta = read_meta(file);
+            let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if done % 16 == 0 || done == total {
+                progress(done, total);
+            }
+            meta
+        })
+        .collect();
+
+    let mut by_dir: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    for file in &files {
+        let dir = file.parent().unwrap_or(&root_path).to_path_buf();
+        by_dir.entry(dir).or_default().push(file.clone());
+    }
+    for list in by_dir.values_mut() {
+        list.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    }
+
+    let mut cover_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut cue_cache: HashMap<PathBuf, Option<Cue>> = HashMap::new();
+
+    let mut tracks = Vec::with_capacity(files.len());
+
+    for (index, file) in files.iter().enumerate() {
+        let meta = &metas[index];
+        let dir = file.parent().unwrap_or(&root_path).to_path_buf();
+        let rel = file
+            .strip_prefix(&root_path)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let dir_rel = dir
+            .strip_prefix(&root_path)
+            .unwrap_or(&dir)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let mut title = meta.title.clone();
+        let mut artist = meta.artist.clone();
+        let mut album = meta.album.clone();
+        let mut album_artist = meta.album_artist.clone();
+        let mut year = meta.year.clone();
+        let mut track_no = meta.track_no;
+        let duration = meta.duration;
+        let embedded_lyrics = meta.embedded_lyrics.clone();
+        let cover_key = meta.cover_key.clone();
+
+        // 同目录 .cue 补全
+        let dir_files = by_dir
+            .get(&dir)
+            .map(|list| list.as_slice())
+            .unwrap_or_else(|| std::slice::from_ref(file));
+        let position = dir_files.iter().position(|item| item == file);
+        let cue_track = {
+            let file_number = leading_number(
+                file.file_stem().and_then(|stem| stem.to_str()).unwrap_or("")
+            );
+            let cue = find_folder_cue(&dir, &mut cue_cache);
+            let matched = match (cue, position) {
+                (Some(cue), Some(index)) if cue.tracks.len() == dir_files.len() => cue.tracks.get(index),
+                (Some(cue), _) => file_number.and_then(|no| cue.tracks.iter().find(|track| track.no == no)),
+                _ => None,
+            };
+            matched.map(|track| CueTrack {
+                no: track.no,
+                title: track.title.clone(),
+                performer: track.performer.clone(),
+            })
+        };
+
+        let cue_album = cue_cache.get(&dir).and_then(|value| value.as_ref()).map(|cue| {
+            (cue.title.clone(), cue.performer.clone(), cue.date.clone())
+        });
+
+        if title.is_empty() {
+            if let Some(track) = &cue_track {
+                title = track.title.clone();
+            }
+        }
+        if title.is_empty() {
+            title = file
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("")
+                .to_string();
+        }
+
+        if artist.is_empty() {
+            if let Some(track) = &cue_track {
+                artist = track.performer.clone();
+            }
+        }
+        if artist.is_empty() {
+            if let Some((_, performer, _)) = &cue_album {
+                artist = performer.clone();
+            }
+        }
+        // 目录结构兜底：Artist/1973.03.01 - Album/01.flac
+        if artist.is_empty() {
+            if let Some(parent) = dir.parent() {
+                if parent != root_path.as_path() {
+                    if let Some(name) = parent.file_name().and_then(|value| value.to_str()) {
+                        if !name.trim().is_empty() {
+                            artist = name.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        if artist.is_empty() {
+            artist = "未知艺术家".to_string();
+        }
+
+        if album.is_empty() {
+            if let Some((cue_title, _, _)) = &cue_album {
+                album = cue_title.clone();
+            }
+        }
+        if album.is_empty() {
+            album = strip_date_prefix(
+                dir.file_name().and_then(|name| name.to_str()).unwrap_or("未知专辑")
+            );
+        }
+
+        if album_artist.is_empty() {
+            if let Some((_, performer, _)) = &cue_album {
+                album_artist = performer.clone();
+            }
+        }
+
+        if year.is_empty() {
+            if let Some((_, _, date)) = &cue_album {
+                year = date.chars().take(4).collect();
+            }
+        }
+        // 文件夹名以年份开头时（1973.03.01 - ...）兜底年份
+        if year.is_empty() {
+            let folder = dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let digits: String = folder.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if digits.len() == 4 {
+                year = digits;
+            }
+        }
+
+        if track_no == 0 {
+            if let Some(track) = &cue_track {
+                track_no = track.no;
+            }
+        }
+        if track_no == 0 {
+            if let Some(no) = leading_number(
+                file.file_stem().and_then(|stem| stem.to_str()).unwrap_or("")
+            ) {
+                track_no = no;
+            }
+        }
+
+        let ext = ext_lower(file);
+        let needs_convert = matches!(ext.as_str(), "ape" | "dsf" | "dff");
+
+
+        // 同目录 .lrc
+        let mut lyrics = String::new();
+        let lrc_path = file.with_extension("lrc");
+        if let Ok(bytes) = fs::read(&lrc_path) {
+            lyrics = decode_text(&bytes);
+        }
+
+        let cover_path = if cover_key.is_none() {
+            find_folder_cover(&dir, &mut cover_cache).map(|path| path.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        tracks.push(Track {
+            path: rel,
+            native_path: file.to_string_lossy().to_string(),
+            name: file.file_name().and_then(|name| name.to_str()).unwrap_or("").to_string(),
+            dir_path: dir_rel,
+            title,
+            artist,
+            album,
+            album_artist,
+            year,
+            track_no,
+            disc_no: meta.disc_no,
+            composer: meta.composer.clone(),
+            duration,
+            format: ext.to_ascii_uppercase(),
+            sample_rate: meta.sample_rate,
+            bits_per_sample: meta.bits_per_sample,
+            channels: meta.channels,
+            cover_key,
+            cover_path,
+            lyrics,
+            embedded_lyrics,
+            needs_convert,
+        });
+    }
+
+    tracks
+}

@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "liusheng",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "http.server", "4783", "--bind", "127.0.0.1"],
+      "port": 4783
+    }
+  ]
+}

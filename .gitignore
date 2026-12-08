@@ -1,0 +1,17 @@
+# Rust / Tauri 构建产物
+desktop-tauri/src-tauri/target/
+desktop-tauri/src-tauri/gen/
+
+# 本地备份
+.backup/
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
+*.log
+
+# Claude Code 本地设置（launch.json 仍会提交）
+.claude/settings.local.json
+
+# WebView2 运行时数据
+*.WebView2/

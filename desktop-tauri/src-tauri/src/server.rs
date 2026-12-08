@@ -1,0 +1,451 @@
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread;
+
+use percent_encoding::percent_decode_str;
+use tiny_http::{Header, Request, Response, Server, StatusCode};
+
+use crate::artists;
+use crate::bass;
+
+static COVERS_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_covers_dir(dir: PathBuf) {
+    let _ = COVERS_DIR.set(dir);
+}
+
+pub fn start() -> u16 {
+    let server = Server::http("127.0.0.1:0").expect("媒体服务器启动失败");
+    let port = server
+        .server_addr()
+        .to_ip()
+        .map(|addr| addr.port())
+        .unwrap_or(0);
+
+    eprintln!("[server] listening on 127.0.0.1:{port}");
+
+    thread::spawn(move || {
+        for request in server.incoming_requests() {
+            // 每个请求单独开线程：APE/DSD 的 PCM 流会长时间占用连接，
+            // 不能把封面和别的播放请求一起堵住
+            thread::spawn(move || {
+                if let Err(err) = handle(request) {
+                    eprintln!("[server] {err}");
+                }
+            });
+        }
+    });
+
+    port
+}
+
+fn handle(request: Request) -> io::Result<()> {
+    let url = request.url().to_string();
+    let path = url.split('?').next().unwrap_or("").to_string();
+
+    match path.as_str() {
+        "/media" => serve_file(request, &url),
+        "/cover" => serve_cover(request, &url),
+        "/artist" => serve_artist(request, &url),
+        "/pcm" => serve_pcm(request, &url),
+        _ => request.respond(Response::empty(StatusCode(404))),
+    }
+}
+
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split('?').nth(1)?;
+    for pair in query.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        if parts.next() == Some(key) {
+            let value = parts.next().unwrap_or("");
+            return Some(percent_decode_str(value).decode_utf8_lossy().to_string());
+        }
+    }
+    None
+}
+
+fn header_string(request: &Request, name: &str) -> Option<String> {
+    request
+        .headers()
+        .iter()
+        .find(|header| header.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|header| header.value.as_str().to_string())
+}
+
+fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
+    if size == 0 {
+        return None;
+    }
+    let spec = value.trim().strip_prefix("bytes=")?;
+    let (start_text, end_text) = spec.split_once('-')?;
+    let last = size - 1;
+
+    let (start, end) = if start_text.trim().is_empty() {
+        // bytes=-N：最后 N 个字节
+        let suffix = end_text.trim().parse::<u64>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        (size.saturating_sub(suffix), last)
+    } else {
+        let start = start_text.trim().parse::<u64>().ok()?;
+        let end = if end_text.trim().is_empty() {
+            last
+        } else {
+            end_text.trim().parse::<u64>().ok()?.min(last)
+        };
+        (start, end)
+    };
+
+    if start > end || start > last {
+        None
+    } else {
+        Some((start, end))
+    }
+}
+
+fn mime_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "ape" => "audio/x-ape",
+        "dsf" => "audio/x-dsf",
+        "dff" => "audio/x-dff",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => "application/octet-stream",
+    }
+}
+
+struct RangeReader {
+    file: File,
+    remaining: u64,
+}
+
+impl Read for RangeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let max = buf.len().min(self.remaining as usize);
+        let read = self.file.read(&mut buf[..max])?;
+        self.remaining = self.remaining.saturating_sub(read as u64);
+        Ok(read)
+    }
+}
+
+fn serve_file(request: Request, url: &str) -> io::Result<()> {
+    let path = match query_param(url, "path") {
+        Some(value) => value,
+        None => return request.respond(Response::empty(StatusCode(404))),
+    };
+
+    let file_path = PathBuf::from(&path);
+    let meta = match fs::metadata(&file_path) {
+        Ok(meta) => meta,
+        Err(_) => return request.respond(Response::empty(StatusCode(404))),
+    };
+    let size = meta.len();
+
+    let range_header = header_string(&request, "Range");
+    let (start, end, partial) = match range_header.as_deref() {
+        Some(value) => match parse_range(value, size) {
+            Some((start, end)) => (start, end, true),
+            None => {
+                let headers = vec![
+                    Header::from_bytes(&b"Content-Range"[..], format!("bytes */{size}").as_bytes())
+                        .unwrap(),
+                ];
+                return request.respond(Response::new(
+                    StatusCode(416),
+                    headers,
+                    io::empty(),
+                    Some(0),
+                    None,
+                ));
+            }
+        },
+        None => (0, size.saturating_sub(1), false),
+    };
+
+    let mut file = match File::open(&file_path) {
+        Ok(file) => file,
+        Err(_) => return request.respond(Response::empty(StatusCode(404))),
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let length = end.saturating_sub(start) + 1;
+
+    let mut headers = vec![
+        Header::from_bytes(&b"Content-Type"[..], mime_for(&file_path).as_bytes()).unwrap(),
+        Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+    ];
+    if partial {
+        headers.push(
+            Header::from_bytes(
+                &b"Content-Range"[..],
+                format!("bytes {start}-{end}/{size}").as_bytes(),
+            )
+            .unwrap(),
+        );
+    }
+
+    let reader = RangeReader {
+        file,
+        remaining: length,
+    };
+
+    let status = if partial { StatusCode(206) } else { StatusCode(200) };
+    request.respond(Response::new(
+        status,
+        headers,
+        reader,
+        Some(length as usize),
+        None,
+    ))
+}
+
+fn serve_cover(request: Request, url: &str) -> io::Result<()> {
+    let key = match query_param(url, "key") {
+        Some(value) => value,
+        None => return request.respond(Response::empty(StatusCode(404))),
+    };
+
+    let dir = match COVERS_DIR.get() {
+        Some(dir) => dir,
+        None => return request.respond(Response::empty(StatusCode(404))),
+    };
+
+    let safe_name = Path::new(&key)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+
+    if safe_name.is_empty() {
+        return request.respond(Response::empty(StatusCode(404)));
+    }
+
+    let file_path = dir.join(safe_name);
+    let data = match fs::read(&file_path) {
+        Ok(data) => data,
+        Err(_) => return request.respond(Response::empty(StatusCode(404))),
+    };
+    let length = data.len();
+
+    let headers = vec![
+        Header::from_bytes(&b"Content-Type"[..], mime_for(&file_path).as_bytes()).unwrap(),
+        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+    ];
+
+    request.respond(Response::new(
+        StatusCode(200),
+        headers,
+        io::Cursor::new(data),
+        Some(length),
+        None,
+    ))
+}
+
+/* 在线歌手头像：首次请求会查网易云并缓存，之后直接读本地文件 */
+fn serve_artist(request: Request, url: &str) -> io::Result<()> {
+    let name = match query_param(url, "name") {
+        Some(value) => value,
+        None => return request.respond(Response::empty(StatusCode(404))),
+    };
+
+    let dir = match COVERS_DIR.get() {
+        Some(dir) => dir,
+        None => return request.respond(Response::empty(StatusCode(404))),
+    };
+
+    let file_path = match artists::image_for(&name, dir) {
+        Some(path) => path,
+        None => return request.respond(Response::empty(StatusCode(404))),
+    };
+
+    let data = match fs::read(&file_path) {
+        Ok(data) => data,
+        Err(_) => return request.respond(Response::empty(StatusCode(404))),
+    };
+    let length = data.len();
+
+    let headers = vec![
+        Header::from_bytes(&b"Content-Type"[..], mime_for(&file_path).as_bytes()).unwrap(),
+        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+        Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800"[..]).unwrap(),
+    ];
+
+    request.respond(Response::new(
+        StatusCode(200),
+        headers,
+        io::Cursor::new(data),
+        Some(length),
+        None,
+    ))
+}
+
+fn make_wav_header(rate: u32, chans: u16, data_size: u32) -> Vec<u8> {
+    let mut header = Vec::with_capacity(44);
+    let byte_rate = rate * chans as u32 * 2;
+
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&(36 + data_size).to_le_bytes());
+    header.extend_from_slice(b"WAVE");
+    header.extend_from_slice(b"fmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&chans.to_le_bytes());
+    header.extend_from_slice(&rate.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&(chans * 2).to_le_bytes());
+    header.extend_from_slice(&16u16.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_size.to_le_bytes());
+    header
+}
+
+struct PcmBody {
+    header: Vec<u8>,
+    header_pos: usize,
+    stream: bass::PcmStream,
+    remaining: u64,
+}
+
+impl Read for PcmBody {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+
+        if self.header_pos < self.header.len() {
+            let available = &self.header[self.header_pos..];
+            let count = available.len().min(buf.len());
+            buf[..count].copy_from_slice(&available[..count]);
+            self.header_pos += count;
+            self.remaining = self.remaining.saturating_sub(count as u64);
+            return Ok(count);
+        }
+
+        // 按声明的长度封顶：BASS 到结尾有时还会继续吐数据
+        let max = buf.len().min(self.remaining as usize);
+        let read = self.stream.read(&mut buf[..max])?;
+        self.remaining = self.remaining.saturating_sub(read as u64);
+        Ok(read)
+    }
+}
+
+fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
+    let path = match query_param(url, "path") {
+        Some(value) => value,
+        None => return request.respond(Response::empty(StatusCode(404))),
+    };
+    let duration = query_param(url, "dur")
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    if duration <= 0.0 || !Path::new(&path).exists() {
+        return request.respond(Response::empty(StatusCode(404)));
+    }
+
+    // 先按 44.1k/2ch 估算总长度，拿到实际采样率后再修正
+    let probe = match bass::PcmStream::open(&path, 0.0) {
+        Some(stream) => stream,
+        None => return request.respond(Response::empty(StatusCode(404))),
+    };
+
+    let rate = probe.freq;
+    let chans = probe.chans.min(2).max(1) as u16;
+    drop(probe);
+
+    let bytes_per_sec = rate as u64 * chans as u64 * 2;
+    let data_size = (duration * bytes_per_sec as f64).round() as u64;
+    let total = 44 + data_size;
+
+    let range_header = header_string(&request, "Range");
+    let (start, end, partial) = match range_header.as_deref() {
+        Some(value) => match parse_range(value, total) {
+            Some((start, end)) => (start, end, true),
+            None => {
+                let headers = vec![Header::from_bytes(
+                    &b"Content-Range"[..],
+                    format!("bytes */{total}").as_bytes(),
+                )
+                .unwrap()];
+                return request.respond(Response::new(
+                    StatusCode(416),
+                    headers,
+                    io::empty(),
+                    Some(0),
+                    None,
+                ));
+            }
+        },
+        None => (0, total.saturating_sub(1), false),
+    };
+
+    let offset_seconds = if start > 44 {
+        (start - 44) as f64 / bytes_per_sec as f64
+    } else {
+        0.0
+    };
+
+    let stream = match bass::PcmStream::open(&path, offset_seconds) {
+        Some(stream) => stream,
+        None => return request.respond(Response::empty(StatusCode(404))),
+    };
+
+    let header = if start < 44 {
+        let full = make_wav_header(rate, chans, data_size as u32);
+        let from = start as usize;
+        let to = (44u64.min(end + 1)) as usize;
+        full[from..to].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let length = end.saturating_sub(start) + 1;
+    let mut headers = vec![
+        Header::from_bytes(&b"Content-Type"[..], &b"audio/wav"[..]).unwrap(),
+        Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+    ];
+    if partial {
+        headers.push(
+            Header::from_bytes(
+                &b"Content-Range"[..],
+                format!("bytes {start}-{end}/{total}").as_bytes(),
+            )
+            .unwrap(),
+        );
+    }
+
+    let body = PcmBody {
+        header,
+        header_pos: 0,
+        stream,
+        remaining: length,
+    };
+
+    let status = if partial { StatusCode(206) } else { StatusCode(200) };
+    request.respond(Response::new(
+        status,
+        headers,
+        body,
+        Some(length as usize),
+        None,
+    ))
+}
