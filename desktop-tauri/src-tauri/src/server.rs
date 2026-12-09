@@ -506,11 +506,17 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
         Some(value) => value,
         None => return request.respond(Response::empty(StatusCode(404))),
     };
-    let duration = query_param(url, "dur")
+    let mut duration = query_param(url, "dur")
         .and_then(|value| value.parse::<f64>().ok())
         .unwrap_or(0.0);
 
-    if duration <= 0.0 || !Path::new(&path).exists() {
+    if !Path::new(&path).exists() {
+        return request.respond(Response::empty(StatusCode(404)));
+    }
+    if duration <= 0.0 {
+        duration = bass::duration(&path);
+    }
+    if duration <= 0.0 {
         return request.respond(Response::empty(StatusCode(404)));
     }
 

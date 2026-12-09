@@ -1,5 +1,6 @@
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_void};
 use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -10,8 +11,13 @@ type HSTREAM = u32;
 
 const BASS_STREAM_DECODE: DWORD = 0x0020_0000;
 const BASS_SAMPLE_FLOAT: DWORD = 0x0000_0100;
+const BASS_UNICODE: DWORD = 0x8000_0000;
 const BASS_POS_BYTE: DWORD = 0;
 const BASS_DATA_FLOAT: DWORD = 0x4000_0000;
+
+fn to_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -30,7 +36,7 @@ struct Api {
     _bass: libloading::Library,
     _ape: Option<libloading::Library>,
     _dsd: Option<libloading::Library>,
-    stream_create_file: unsafe extern "C" fn(BOOL, *const c_char, QWORD, QWORD, DWORD) -> HSTREAM,
+    stream_create_file: unsafe extern "C" fn(BOOL, *const c_void, QWORD, QWORD, DWORD) -> HSTREAM,
     stream_free: unsafe extern "C" fn(HSTREAM) -> BOOL,
     channel_get_info: unsafe extern "C" fn(HSTREAM, *mut ChannelInfo) -> BOOL,
     channel_get_data: unsafe extern "C" fn(HSTREAM, *mut c_void, DWORD) -> DWORD,
@@ -77,8 +83,8 @@ pub fn init(dir: &Path) {
             init(-1, 44100, 0, std::ptr::null_mut(), std::ptr::null_mut());
         }
 
-        // 插件：APE / DSD
-        let plugin_load: Option<unsafe extern "C" fn(*const c_char, DWORD) -> DWORD> =
+        // 插件：APE / DSD（Windows 安装路径可能含中文，必须用 UTF-16 + BASS_UNICODE）
+        let plugin_load: Option<unsafe extern "C" fn(*const c_void, DWORD) -> DWORD> =
             load_fn(&bass, b"BASS_PluginLoad\0");
 
         let mut ape = None;
@@ -91,10 +97,12 @@ pub fn init(dir: &Path) {
                     continue;
                 }
                 if let Ok(lib) = libloading::Library::new(&plugin_path) {
-                    if let Ok(c_path) = CString::new(plugin_path.to_string_lossy().to_string()) {
-                        load(c_path.as_ptr(), 0);
-                        *slot = Some(lib);
+                    let wide = to_wide_null(&plugin_path);
+                    let handle = load(wide.as_ptr() as *const c_void, BASS_UNICODE);
+                    if handle == 0 {
+                        eprintln!("[bass] 插件加载失败：{:?}", plugin_path);
                     }
+                    *slot = Some(lib);
                 }
             }
         }
@@ -155,15 +163,15 @@ pub struct PcmStream {
 impl PcmStream {
     pub fn open(path: &str, seek_secs: f64) -> Option<Self> {
         let api = API.get()?;
-        let c_path = CString::new(path).ok()?;
+        let wide = to_wide_null(Path::new(path));
 
         unsafe {
             let handle = (api.stream_create_file)(
                 0,
-                c_path.as_ptr(),
+                wide.as_ptr() as *const c_void,
                 0,
                 0,
-                BASS_STREAM_DECODE | BASS_SAMPLE_FLOAT,
+                BASS_STREAM_DECODE | BASS_SAMPLE_FLOAT | BASS_UNICODE,
             );
             if handle == 0 {
                 eprintln!("[bass] 打开失败：{} ({})", path, (api.error_get_code)());
@@ -267,13 +275,16 @@ pub fn duration(path: &str) -> f64 {
         Some(api) => api,
         None => return 0.0,
     };
-    let c_path = match CString::new(path) {
-        Ok(value) => value,
-        Err(_) => return 0.0,
-    };
+    let wide = to_wide_null(Path::new(path));
 
     unsafe {
-        let handle = (api.stream_create_file)(0, c_path.as_ptr(), 0, 0, BASS_STREAM_DECODE);
+        let handle = (api.stream_create_file)(
+            0,
+            wide.as_ptr() as *const c_void,
+            0,
+            0,
+            BASS_STREAM_DECODE | BASS_UNICODE,
+        );
         if handle == 0 {
             return 0.0;
         }

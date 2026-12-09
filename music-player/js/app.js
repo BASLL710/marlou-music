@@ -1281,7 +1281,7 @@ async function getTrackURL(track) {
     // APE / DSD 不落盘：实时解码成 WAV 流，<audio> 照常播放和拖动
     if (track.needsConvert) {
       const duration = Math.max(0, Number(track.duration) || 0);
-      if (duration > 0) return pcmUrlFor(track.nativePath, duration);
+      return pcmUrlFor(track.nativePath, duration);
     }
     return mediaUrlForPath(track.nativePath);
   }
