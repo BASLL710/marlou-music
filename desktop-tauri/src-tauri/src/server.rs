@@ -9,20 +9,95 @@ use std::thread;
 
 use image::imageops::FilterType;
 use percent_encoding::percent_decode_str;
-use tiny_http::{Header, Request, Response, Server, StatusCode};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::artists;
 use crate::bass;
+use crate::scan;
 
 static COVERS_DIR: OnceLock<PathBuf> = OnceLock::new();
+static ALLOWED_ROOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static PCM_INFO_CACHE: OnceLock<Mutex<HashMap<String, (u32, u16)>>> = OnceLock::new();
 
 fn pcm_info_cache() -> &'static Mutex<HashMap<String, (u32, u16)>> {
     PCM_INFO_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn allowed_root_lock() -> &'static Mutex<Option<PathBuf>> {
+    ALLOWED_ROOT.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_allowed_root(dir: PathBuf) {
+    let canonical = fs::canonicalize(&dir).unwrap_or(dir);
+    if let Ok(mut guard) = allowed_root_lock().lock() {
+        *guard = Some(canonical);
+    }
+}
+
 pub fn set_covers_dir(dir: PathBuf) {
     let _ = COVERS_DIR.set(dir);
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    o == "http://tauri.localhost"
+        || o == "https://tauri.localhost"
+        || o == "tauri://localhost"
+        || o.starts_with("http://127.0.0.1:")
+        || o == "http://127.0.0.1"
+        || o.starts_with("http://localhost:")
+        || o == "http://localhost"
+}
+
+fn cors_header(request: &Request) -> Option<Header> {
+    let origin = header_string(request, "Origin")?;
+    if is_allowed_origin(&origin) {
+        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes()).ok()
+    } else {
+        None
+    }
+}
+
+fn is_allowed_media_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "mp3"
+            | "flac"
+            | "wav"
+            | "m4a"
+            | "aac"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "ape"
+            | "dsf"
+            | "dff"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "bmp"
+    )
+}
+
+/* 限制 /media 和 /pcm 仅可访问允许的媒体格式，且必须位于已选音乐库目录树内（防路径穿越与任意文件读取） */
+fn resolve_allowed_media(path: &Path) -> Option<PathBuf> {
+    if !is_allowed_media_ext(path) {
+        return None;
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    if let Ok(guard) = allowed_root_lock().lock() {
+        if let Some(root) = guard.as_ref() {
+            if !canonical.starts_with(root) {
+                return None;
+            }
+        }
+    }
+    Some(canonical)
 }
 
 pub fn start() -> u16 {
@@ -184,15 +259,18 @@ fn thumb_cache_path(source: &Path, width: u32) -> Option<PathBuf> {
 
 /* 生成或读取封面缩略图：避免把 3~10MB 超高分辨率原图直接塞给 200px 卡片导致 WebView2 显存爆表卡死 */
 fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Result<()> {
+    let cors = cors_header(&request);
     let cache_path = thumb_cache_path(source, width);
     if let Some(ref cp) = cache_path {
         if let Ok(cached) = fs::read(cp) {
             let len = cached.len();
-            let headers = vec![
+            let mut headers = vec![
                 Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap(),
-                Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
                 Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
             ];
+            if let Some(h) = cors {
+                headers.push(h);
+            }
             return request.respond(Response::new(
                 StatusCode(200),
                 headers,
@@ -211,11 +289,13 @@ fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Resul
     // 已经很小的图直接返回，省去解码重编码
     if raw.len() <= 120 * 1024 {
         let len = raw.len();
-        let headers = vec![
+        let mut headers = vec![
             Header::from_bytes(&b"Content-Type"[..], mime_for(source).as_bytes()).unwrap(),
-            Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
             Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
         ];
+        if let Some(h) = cors {
+            headers.push(h);
+        }
         return request.respond(Response::new(
             StatusCode(200),
             headers,
@@ -240,14 +320,16 @@ fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Resul
 
     if let Some(bytes) = resized_bytes {
         if let Some(ref cp) = cache_path {
-            let _ = fs::write(cp, &bytes);
+            let _ = scan::write_file_atomic(cp, &bytes);
         }
         let len = bytes.len();
-        let headers = vec![
+        let mut headers = vec![
             Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap(),
-            Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
             Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
         ];
+        if let Some(h) = cors {
+            headers.push(h);
+        }
         return request.respond(Response::new(
             StatusCode(200),
             headers,
@@ -259,11 +341,13 @@ fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Resul
 
     // 解码失败兜底返回原图
     let len = raw.len();
-    let headers = vec![
+    let mut headers = vec![
         Header::from_bytes(&b"Content-Type"[..], mime_for(source).as_bytes()).unwrap(),
-        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
         Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=86400"[..]).unwrap(),
     ];
+    if let Some(h) = cors {
+        headers.push(h);
+    }
     request.respond(Response::new(
         StatusCode(200),
         headers,
@@ -279,7 +363,10 @@ fn serve_file(request: Request, url: &str) -> io::Result<()> {
         None => return request.respond(Response::empty(StatusCode(404))),
     };
 
-    let file_path = PathBuf::from(&path);
+    let file_path = match resolve_allowed_media(Path::new(&path)) {
+        Some(p) => p,
+        None => return request.respond(Response::empty(StatusCode(403))),
+    };
     if let Some(width) = parse_thumb_width(url) {
         if mime_for(&file_path).starts_with("image/") {
             return serve_resized_image(request, &file_path, width);
@@ -290,6 +377,26 @@ fn serve_file(request: Request, url: &str) -> io::Result<()> {
         Err(_) => return request.respond(Response::empty(StatusCode(404))),
     };
     let size = meta.len();
+    let cors = cors_header(&request);
+    let is_head = matches!(request.method(), Method::Head);
+
+    let mime = mime_for(&file_path);
+    if size == 0 {
+        let mut headers = vec![
+            Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()).unwrap(),
+            Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+        ];
+        if let Some(h) = cors {
+            headers.push(h);
+        }
+        return request.respond(Response::new(
+            StatusCode(200),
+            headers,
+            io::empty(),
+            Some(0),
+            None,
+        ));
+    }
 
     let range_header = header_string(&request, "Range");
     let (start, end, partial) = match range_header.as_deref() {
@@ -309,22 +416,17 @@ fn serve_file(request: Request, url: &str) -> io::Result<()> {
                 ));
             }
         },
-        None => (0, size.saturating_sub(1), false),
+        None => (0, size - 1, false),
     };
 
-    let mut file = match File::open(&file_path) {
-        Ok(file) => file,
-        Err(_) => return request.respond(Response::empty(StatusCode(404))),
-    };
-    file.seek(SeekFrom::Start(start))?;
     let length = end.saturating_sub(start) + 1;
-
-    let mime = mime_for(&file_path);
     let mut headers = vec![
         Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()).unwrap(),
         Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
-        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
     ];
+    if let Some(h) = cors {
+        headers.push(h);
+    }
     if mime.starts_with("image/") {
         headers.push(
             Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=86400"[..]).unwrap(),
@@ -340,12 +442,28 @@ fn serve_file(request: Request, url: &str) -> io::Result<()> {
         );
     }
 
+    let status = if partial { StatusCode(206) } else { StatusCode(200) };
+    if is_head {
+        return request.respond(Response::new(
+            status,
+            headers,
+            io::empty(),
+            Some(length as usize),
+            None,
+        ));
+    }
+
+    let mut file = match File::open(&file_path) {
+        Ok(file) => file,
+        Err(_) => return request.respond(Response::empty(StatusCode(404))),
+    };
+    file.seek(SeekFrom::Start(start))?;
+
     let reader = RangeReader {
         file,
         remaining: length,
     };
 
-    let status = if partial { StatusCode(206) } else { StatusCode(200) };
     request.respond(Response::new(
         status,
         headers,
@@ -380,17 +498,20 @@ fn serve_cover(request: Request, url: &str) -> io::Result<()> {
         return serve_resized_image(request, &file_path, width);
     }
 
+    let cors = cors_header(&request);
     let data = match fs::read(&file_path) {
         Ok(data) => data,
         Err(_) => return request.respond(Response::empty(StatusCode(404))),
     };
     let length = data.len();
 
-    let headers = vec![
+    let mut headers = vec![
         Header::from_bytes(&b"Content-Type"[..], mime_for(&file_path).as_bytes()).unwrap(),
-        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
         Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
     ];
+    if let Some(h) = cors {
+        headers.push(h);
+    }
 
     request.respond(Response::new(
         StatusCode(200),
@@ -413,13 +534,16 @@ fn serve_artist(request: Request, url: &str) -> io::Result<()> {
         None => return request.respond(Response::empty(StatusCode(404))),
     };
 
+    let cors = cors_header(&request);
     let file_path = match artists::image_for(&name, dir) {
         Some(path) => path,
         None => {
-            let headers = vec![
-                Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+            let mut headers = vec![
                 Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=600"[..]).unwrap(),
             ];
+            if let Some(h) = cors {
+                headers.push(h);
+            }
             return request.respond(Response::new(
                 StatusCode(404),
                 headers,
@@ -436,11 +560,13 @@ fn serve_artist(request: Request, url: &str) -> io::Result<()> {
     };
     let length = data.len();
 
-    let headers = vec![
+    let mut headers = vec![
         Header::from_bytes(&b"Content-Type"[..], mime_for(&file_path).as_bytes()).unwrap(),
-        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
         Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800"[..]).unwrap(),
     ];
+    if let Some(h) = cors {
+        headers.push(h);
+    }
 
     request.respond(Response::new(
         StatusCode(200),
@@ -506,13 +632,19 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
         Some(value) => value,
         None => return request.respond(Response::empty(StatusCode(404))),
     };
+    let allowed_path = match resolve_allowed_media(Path::new(&path)) {
+        Some(p) => p,
+        None => return request.respond(Response::empty(StatusCode(403))),
+    };
+    // Windows canonicalize 会带 \\?\ 前缀，部分 BASS 插件不认，校验通过后去掉该前缀再交给 BASS
+    let raw_canon = allowed_path.to_string_lossy();
+    let path = raw_canon.strip_prefix(r"\\?\").unwrap_or(&raw_canon).to_string();
+    let cors = cors_header(&request);
+
     let mut duration = query_param(url, "dur")
         .and_then(|value| value.parse::<f64>().ok())
         .unwrap_or(0.0);
 
-    if !Path::new(&path).exists() {
-        return request.respond(Response::empty(StatusCode(404)));
-    }
     if duration <= 0.0 {
         duration = bass::duration(&path);
     }
@@ -590,7 +722,8 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
     };
 
     let header = if start < 44 {
-        let full = make_wav_header(rate, chans, data_size as u32);
+        let wav_data_size = u32::try_from(data_size).unwrap_or(u32::MAX - 36);
+        let full = make_wav_header(rate, chans, wav_data_size);
         let from = start as usize;
         let to = (44u64.min(end + 1)) as usize;
         full[from..to].to_vec()
@@ -602,8 +735,10 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
     let mut headers = vec![
         Header::from_bytes(&b"Content-Type"[..], &b"audio/wav"[..]).unwrap(),
         Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
-        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
     ];
+    if let Some(h) = cors {
+        headers.push(h);
+    }
     if partial {
         headers.push(
             Header::from_bytes(

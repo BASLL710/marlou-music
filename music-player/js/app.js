@@ -34,9 +34,17 @@ async function setupTauriShell() {
   nativeMediaBase = port ? `http://127.0.0.1:${port}` : null;
 
   let scanProgressCallback = null;
+  let exclusiveEndedCallback = null;
+  let exclusiveErrorCallback = null;
   if (tauri.event && typeof tauri.event.listen === 'function') {
     tauri.event.listen('scan-progress', (event) => {
       if (scanProgressCallback) scanProgressCallback(event.payload || {});
+    });
+    tauri.event.listen('exclusive-ended', () => {
+      if (exclusiveEndedCallback) exclusiveEndedCallback();
+    });
+    tauri.event.listen('exclusive-error', (event) => {
+      if (exclusiveErrorCallback) exclusiveErrorCallback((event.payload && event.payload.message) || '独占音频设备异常');
     });
   }
 
@@ -59,9 +67,25 @@ async function setupTauriShell() {
       const tracks = await invoke('scan_library', { root });
       return { canceled: false, root, tracks };
     },
+    setLibraryRoot: async (root) => {
+      if (!root) return;
+      try { await invoke('set_library_root', { root }); } catch (_) { /* ignore */ }
+    },
     readTrackLyrics: async (path) => {
       if (!path) return '';
       try { return await invoke('read_track_lyrics', { path }); } catch (_) { return ''; }
+    },
+    exclusive: {
+      load: (path, startSecs = 0, autoplay = false) =>
+        invoke('exclusive_load', { path, startSecs, autoplay }),
+      play: () => invoke('exclusive_play'),
+      pause: () => invoke('exclusive_pause'),
+      seek: (secs) => invoke('exclusive_seek', { secs }),
+      setVolume: (volume, muted) => invoke('exclusive_set_volume', { volume, muted }),
+      stop: () => invoke('exclusive_stop'),
+      state: () => invoke('exclusive_state'),
+      onEnded: (cb) => { exclusiveEndedCallback = cb; },
+      onError: (cb) => { exclusiveErrorCallback = cb; }
     },
     onScanProgress: (callback) => { scanProgressCallback = callback; },
     ensurePlayable: null,
@@ -458,6 +482,11 @@ const state = {
   playing: false,
   volume: 0.8,
   muted: false,
+  audioMode: 'shared',
+  exclusiveActive: false,
+  exclusivePos: 0,
+  exclusiveDuration: 0,
+  exclusiveInfo: null,
   onlineLyrics: true,
   onlineArtistImages: true,
 
@@ -818,6 +847,7 @@ function extractNpPalette(url) {
     };
 
     const img = new Image();
+    if (/^https?:\/\//i.test(url)) img.crossOrigin = 'anonymous';
     const timer = setTimeout(() => finish(null), 2500);
     img.onload = () => {
       clearTimeout(timer);
@@ -914,7 +944,13 @@ function setNpTint(palette) {
   const host = refs.npTint;
   if (!host) return;
 
-  $$('.np-tint-layer', host).forEach((layer) => {
+  const prevLayers = $$('.np-tint-layer', host);
+  prevLayers.forEach((layer, idx) => {
+    // 快速连续切歌时只保留最近一层做淡出，多余旧层直接清理
+    if (idx < prevLayers.length - 1) {
+      layer.remove();
+      return;
+    }
     layer.classList.remove('on');
     setTimeout(() => layer.remove(), 1500);
   });
@@ -974,8 +1010,10 @@ function resetCovers() {
   }
   state.coverURLs = [];
   state.coverCache.clear();
+  decodedCovers.clear();
   npPaletteCache.clear();
   npPaletteToken++;
+  if (typeof clearSketchCache === 'function') clearSketchCache();
 }
 
 /* ---------- 渲染 ---------- */
@@ -1297,10 +1335,64 @@ function setQueue(list, startTrack) {
   updateQueueCurrent();
 }
 
+function exclusiveApi() {
+  return window.desktopShell && window.desktopShell.exclusive ? window.desktopShell.exclusive : null;
+}
+
+function canUseExclusive(track) {
+  return state.audioMode === 'exclusive' && !!exclusiveApi() && !!(track && track.nativePath);
+}
+
+function playbackTime() {
+  if (state.exclusiveActive) return Number.isFinite(state.exclusivePos) ? state.exclusivePos : 0;
+  return Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+}
+
+function playbackDuration() {
+  if (state.exclusiveActive) {
+    if (Number.isFinite(state.exclusiveDuration) && state.exclusiveDuration > 0) return state.exclusiveDuration;
+    const track = currentTrack();
+    return track && Number.isFinite(track.duration) ? track.duration : 0;
+  }
+  return Number.isFinite(audio.duration) ? audio.duration : 0;
+}
+
+function isPlaybackPaused() {
+  return state.exclusiveActive ? !state.playing : audio.paused;
+}
+
+function pauseAudio() {
+  if (state.exclusiveActive) {
+    const api = exclusiveApi();
+    if (api) api.pause().catch(() => {});
+    state.playing = false;
+    updatePlayState();
+    stopProgressLoop();
+    updateProgress(true);
+    saveResume(true);
+    return;
+  }
+  audio.pause();
+}
+
+function seekPlaybackTo(secs) {
+  const duration = playbackDuration();
+  const target = duration > 0 ? Math.max(0, Math.min(duration, secs)) : Math.max(0, secs);
+  if (state.exclusiveActive) {
+    state.exclusivePos = target;
+    const api = exclusiveApi();
+    if (api) api.seek(target).catch(() => {});
+    updateProgress(true);
+    syncLyrics(true);
+    return;
+  }
+  audio.currentTime = target;
+}
+
 async function startPlayback(list, track) {
   setQueue(list, track);
-  const ok = await loadCurrent(track);
-  if (ok) playAudio();
+  const ok = await loadCurrent(track, { autoplay: true });
+  if (ok && !state.exclusiveActive) playAudio();
   return ok;
 }
 
@@ -1330,7 +1422,7 @@ function saveResume(force = false) {
   try {
     localStorage.setItem(RESUME_KEY, JSON.stringify({
       path: track.path,
-      position: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+      position: playbackTime(),
       queue: queuePaths,
       ts: now
     }));
@@ -1363,16 +1455,24 @@ async function restoreResume() {
 
   setQueue(queue, track);
 
-  const ok = await loadCurrent(track);
+  const savedPos = Math.max(0, Number(saved.position) || 0);
+  const initialPos = track.duration && savedPos > track.duration - 3 ? 0 : savedPos;
+
+  const ok = await loadCurrent(track, { startSecs: initialPos, autoplay: false });
   if (!ok) return false;
 
-  const position = Math.max(0, Number(saved.position) || 0);
-  if (position > 0.5) {
+  if (state.exclusiveActive) {
+    updateProgress(true);
+    saveResume(true);
+    return true;
+  }
+
+  if (savedPos > 0.5) {
     const apply = () => {
       const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
       // 上次已经听到结尾的就从头开始
-      audio.currentTime = duration && position > duration - 3 ? 0 : position;
-      updateProgress();
+      audio.currentTime = duration && savedPos > duration - 3 ? 0 : savedPos;
+      updateProgress(true);
       saveResume(true);
     };
     if (audio.readyState >= 1) apply();
@@ -1388,8 +1488,58 @@ async function playAllThenOpen(list, track, originEl = null) {
   if (ok && !refs.nowplaying.classList.contains('show')) openNowPlaying(originEl);
 }
 
-async function loadCurrent(track) {
+async function loadCurrent(track, { startSecs = 0, autoplay = false } = {}) {
   const seq = ++loadSeq;
+  const api = exclusiveApi();
+
+  // 桌面版耳机独占模式（WASAPI Exclusive）
+  if (canUseExclusive(track)) {
+    try {
+      try { audio.pause(); } catch (_) { /* ignore */ }
+      audio.removeAttribute('src');
+      try { audio.load(); } catch (_) { /* ignore */ }
+
+      await api.setVolume(state.volume, state.muted).catch(() => {});
+      const info = await api.load(track.nativePath, Math.max(0, Number(startSecs) || 0), !!autoplay);
+      if (seq !== loadSeq) return false;
+
+      const oldURL = state.currentURL;
+      state.currentId = track.id;
+      state.currentURL = null;
+      state.exclusiveActive = true;
+      state.exclusivePos = Math.max(0, Number(startSecs) || 0);
+      state.exclusiveDuration = (info && info.duration > 0) ? info.duration : (Number(track.duration) || 0);
+      state.exclusiveInfo = info || null;
+      state.playing = !!autoplay;
+
+      if (info && info.duration > 0 && !track.duration) {
+        track.duration = info.duration;
+        updateDurationCell(track);
+      }
+
+      if (oldURL) {
+        try { URL.revokeObjectURL(oldURL); } catch (_) { /* ignore */ }
+      }
+
+      updateNowPlaying(track);
+      updatePlayState();
+      updateProgress(true);
+      if (state.playing) startProgressLoop();
+      else stopProgressLoop();
+      return true;
+    } catch (err) {
+      if (seq !== loadSeq) return false;
+      state.exclusiveActive = false;
+      state.exclusiveInfo = null;
+      toast(String(err || '无法开启耳机独占模式，已自动切回标准输出'));
+      // 独占设备被占用或不支持时，自动回退标准 <audio> 播放，避免放不出声
+    }
+  } else if (state.exclusiveActive && api) {
+    state.exclusiveActive = false;
+    state.exclusiveInfo = null;
+    api.stop().catch(() => {});
+  }
+
   let url;
   try {
     url = await getTrackURL(track);
@@ -1398,16 +1548,28 @@ async function loadCurrent(track) {
     return false;
   }
   if (seq !== loadSeq) {
-    if (!track.src) URL.revokeObjectURL(url);
+    if (typeof url === 'string' && url.startsWith('blob:')) URL.revokeObjectURL(url);
     return false;
   }
 
   const oldURL = state.currentURL;
   state.currentId = track.id;
-  state.currentURL = track.src ? null : url;
+  state.currentURL = (typeof url === 'string' && url.startsWith('blob:')) ? url : null;
+  state.exclusiveActive = false;
+  state.exclusiveInfo = null;
 
   audio.src = url;
   audio.load();
+  if (startSecs > 0.05) {
+    const targetPos = Math.max(0, Number(startSecs) || 0);
+    const applyPos = () => {
+      const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+      audio.currentTime = dur ? Math.min(dur, targetPos) : targetPos;
+      updateProgress(true);
+    };
+    if (audio.readyState >= 1) applyPos();
+    else audio.addEventListener('loadedmetadata', applyPos, { once: true });
+  }
   state.playing = false;
 
   if (oldURL) {
@@ -1420,6 +1582,23 @@ async function loadCurrent(track) {
 }
 
 function playAudio() {
+  if (state.exclusiveActive) {
+    const api = exclusiveApi();
+    if (!api) return;
+    api.setVolume(state.volume, state.muted).catch(() => {});
+    api.play()
+      .then(() => {
+        state.playing = true;
+        updatePlayState();
+        startProgressLoop();
+      })
+      .catch((err) => {
+        state.playing = false;
+        updatePlayState();
+        toast(String(err || '独占播放启动失败'));
+      });
+    return;
+  }
   const promise = audio.play();
   if (promise && typeof promise.catch === 'function') {
     promise.catch(() => {
@@ -1435,14 +1614,14 @@ function togglePlay() {
     if (list.length) startPlayback(list, list[0]);
     return;
   }
-  if (audio.paused) playAudio();
-  else audio.pause();
+  if (isPlaybackPaused()) playAudio();
+  else pauseAudio();
 }
 
 async function playQueueAt(index) {
   const track = state.queue[index];
   if (!track) return;
-  if (await loadCurrent(track)) playAudio();
+  if (await loadCurrent(track, { autoplay: true }) && !state.exclusiveActive) playAudio();
 }
 
 function currentQueueIndex() {
@@ -1456,18 +1635,18 @@ function next() {
   if (index >= 0 && index < state.queue.length - 1) {
     playQueueAt(index + 1);
   } else {
-    audio.pause();
-    audio.currentTime = 0;
-    updateProgress();
+    pauseAudio();
+    seekPlaybackTo(0);
+    updateProgress(true);
   }
 }
 
 function prev() {
   if (!state.queue.length) return;
 
-  if (audio.currentTime > 3) {
-    audio.currentTime = 0;
-    updateProgress();
+  if (playbackTime() > 3) {
+    seekPlaybackTo(0);
+    updateProgress(true);
     return;
   }
 
@@ -1475,8 +1654,8 @@ function prev() {
   if (index > 0) {
     playQueueAt(index - 1);
   } else {
-    audio.currentTime = 0;
-    updateProgress();
+    seekPlaybackTo(0);
+    updateProgress(true);
   }
 }
 
@@ -1489,7 +1668,7 @@ async function playFromQueueIndex(index) {
     return;
   }
 
-  if (await loadCurrent(track)) playAudio();
+  if (await loadCurrent(track, { autoplay: true }) && !state.exclusiveActive) playAudio();
   updateQueueCurrent();
 }
 
@@ -1517,7 +1696,11 @@ function setNpBackground(value, fallbackHue = null) {
   }
 
   const old = $$('.np-bg-layer', refs.npBg);
-  old.forEach((layer) => {
+  old.forEach((layer, idx) => {
+    if (idx < old.length - 1) {
+      layer.remove();
+      return;
+    }
     layer.classList.remove('on');
     setTimeout(() => layer.remove(), 1500);
   });
@@ -1596,10 +1779,27 @@ let seeking = false;
 let progressFrame = 0;
 let lastProgressPaint = 0;
 let lastProgressValue = '';
+let exclusivePolling = false;
+
+function pollExclusiveState() {
+  if (!state.exclusiveActive || !state.playing || exclusivePolling) return;
+  const api = exclusiveApi();
+  if (!api) return;
+  exclusivePolling = true;
+  api.state()
+    .then((snap) => {
+      if (!snap || !state.exclusiveActive) return;
+      if (Number.isFinite(snap.currentTime)) state.exclusivePos = snap.currentTime;
+      if (Number.isFinite(snap.duration) && snap.duration > 0) state.exclusiveDuration = snap.duration;
+      updateProgress();
+    })
+    .catch(() => {})
+    .finally(() => { exclusivePolling = false; });
+}
 
 function updateProgress(force = false) {
-  const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
-  const current = audio.currentTime || 0;
+  const duration = playbackDuration();
+  const current = playbackTime();
   const ratio = duration ? current / duration : 0;
   const npVisible = !!(refs.nowplaying && refs.nowplaying.classList.contains('show'));
 
@@ -1634,7 +1834,8 @@ function updateProgress(force = false) {
 function progressTick(now) {
   if (!lastProgressPaint || now - lastProgressPaint >= 120) {
     lastProgressPaint = now;
-    updateProgress();
+    if (state.exclusiveActive) pollExclusiveState();
+    else updateProgress();
   }
   progressFrame = state.playing ? requestAnimationFrame(progressTick) : 0;
 }
@@ -1668,7 +1869,7 @@ function showSeekTip(input, ratio) {
   const box = input.getBoundingClientRect();
   const host = tip.parentElement.getBoundingClientRect();
   tip.style.left = `${box.left - host.left + box.width * Math.max(0, Math.min(1, ratio))}px`;
-  tip.textContent = fmt((audio.duration || 0) * ratio);
+  tip.textContent = fmt(playbackDuration() * ratio);
   tip.classList.add('show');
 }
 
@@ -1679,14 +1880,15 @@ function hideSeekTip(input) {
 }
 
 function onSeek(event) {
-  const duration = audio.duration;
+  const duration = playbackDuration();
   if (!Number.isFinite(duration) || duration <= 0) return;
 
   const ratio = Number(event.target.value) / 1000;
-  audio.currentTime = ratio * duration;
+  const target = ratio * duration;
+  seekPlaybackTo(target);
   setRangeFill(refs.seek, ratio * 100);
   setRangeFill(refs.npSeek, ratio * 100);
-  refs.curTime.textContent = fmt(audio.currentTime);
+  refs.curTime.textContent = fmt(target);
   refs.npCurTime.textContent = refs.curTime.textContent;
   showSeekTip(event.target, ratio);
 }
@@ -1694,6 +1896,8 @@ function onSeek(event) {
 function applyVolume() {
   audio.volume = state.volume;
   audio.muted = state.muted;
+  const ex = exclusiveApi();
+  if (ex) ex.setVolume(state.volume, state.muted).catch(() => {});
   const percent = Math.round(state.volume * 100);
   const volumeIcon = state.muted || state.volume === 0 ? 'mute' : 'volume';
 
@@ -2097,7 +2301,7 @@ async function openNowPlayingInner(track, originEl = null) {
   // 封面先加载好，动画一开始就有画面
   if (track.coverUrl) {
     await Promise.race([
-      preloadCover(track.coverUrl),
+      preloadCover(thumbUrlFor(track.coverUrl, 800)),
       new Promise((resolve) => setTimeout(resolve, 150))
     ]);
   }
@@ -2481,17 +2685,17 @@ function initMediaSession() {
   };
 
   safe('play', () => playAudio());
-  safe('pause', () => audio.pause());
+  safe('pause', () => pauseAudio());
   safe('previoustrack', () => prev());
   safe('nexttrack', () => next());
   safe('seekbackward', (details) => {
-    if (state.currentId) audio.currentTime = Math.max(0, audio.currentTime - (details.seekOffset || 10));
+    if (state.currentId) seekPlaybackTo(Math.max(0, playbackTime() - (details.seekOffset || 10)));
   });
   safe('seekforward', (details) => {
-    if (state.currentId) audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + (details.seekOffset || 10));
+    if (state.currentId) seekPlaybackTo(Math.min(playbackDuration(), playbackTime() + (details.seekOffset || 10)));
   });
   safe('seekto', (details) => {
-    if (state.currentId && details.seekTime != null) audio.currentTime = details.seekTime;
+    if (state.currentId && details.seekTime != null) seekPlaybackTo(details.seekTime);
   });
 }
 
@@ -2503,7 +2707,7 @@ function setupMediaSession(track) {
       artist: artistNameOf(track),
       album: track.album || '',
       artwork: track.coverUrl
-        ? [{ src: track.coverUrl, sizes: '512x512', type: 'image/jpeg' }]
+        ? [{ src: thumbUrlFor(track.coverUrl, 400), sizes: '400x400', type: 'image/jpeg' }]
         : []
     });
   } catch (_) { /* ignore */ }
@@ -3555,7 +3759,7 @@ function syncLyrics(force = false) {
   const lyrics = state.lyrics;
   if (!lyrics || !lyrics.synced || !lyrics.lines.length) return;
 
-  const now = (audio.currentTime || 0) + 0.15;
+  const now = playbackTime() + 0.15;
   let index = -1;
   for (let i = 0; i < lyrics.lines.length; i++) {
     if (lyrics.lines[i].time <= now) index = i;
@@ -3821,6 +4025,15 @@ function stopAndReset() {
   try { audio.pause(); } catch (_) { /* ignore */ }
   audio.removeAttribute('src');
   try { audio.load(); } catch (_) { /* ignore */ }
+  if (state.exclusiveActive) {
+    const api = exclusiveApi();
+    if (api) api.stop().catch(() => {});
+  }
+  state.exclusiveActive = false;
+  state.exclusivePos = 0;
+  state.exclusiveDuration = 0;
+  state.exclusiveInfo = null;
+  stopProgressLoop();
 
   if (state.currentURL) {
     try { URL.revokeObjectURL(state.currentURL); } catch (_) { /* ignore */ }
@@ -4247,9 +4460,9 @@ function onLyricClick(event) {
   const item = state.lyrics.lines[Number(line.dataset.lyricIndex)];
   if (!item || item.time == null) return;
 
-  audio.currentTime = Math.max(0, item.time);
-  if (audio.paused) playAudio();
-  updateProgress();
+  seekPlaybackTo(Math.max(0, item.time));
+  if (isPlaybackPaused()) playAudio();
+  updateProgress(true);
   syncLyrics(true);
 }
 
@@ -4275,9 +4488,9 @@ function onKeydown(event) {
     event.preventDefault();
     togglePlay();
   } else if (event.code === 'ArrowRight' && state.currentId) {
-    audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 5);
+    seekPlaybackTo(Math.min(playbackDuration(), playbackTime() + 5));
   } else if (event.code === 'ArrowLeft' && state.currentId) {
-    audio.currentTime = Math.max(0, audio.currentTime - 5);
+    seekPlaybackTo(Math.max(0, playbackTime() - 5));
   } else if (event.code === 'ArrowUp') {
     event.preventDefault();
     state.volume = Math.min(1, state.volume + 0.05);
@@ -4458,11 +4671,16 @@ function bindUI() {
   });
 
   document.addEventListener('keydown', onKeydown);
-  window.addEventListener('beforeunload', () => saveResume(true));
+  window.addEventListener('beforeunload', () => {
+    saveResume(true);
+    const ex = exclusiveApi();
+    if (ex && state.exclusiveActive) ex.stop().catch(() => {});
+  });
 
-  audio.addEventListener('timeupdate', () => updateProgress());
-  audio.addEventListener('seeked', () => { updateProgress(true); syncLyrics(true); });
+  audio.addEventListener('timeupdate', () => { if (!state.exclusiveActive) updateProgress(); });
+  audio.addEventListener('seeked', () => { if (!state.exclusiveActive) { updateProgress(true); syncLyrics(true); } });
   audio.addEventListener('loadedmetadata', () => {
+    if (state.exclusiveActive) return;
     const track = currentTrack();
     if (track && Number.isFinite(audio.duration) && audio.duration > 0) {
       track.duration = audio.duration;
@@ -4470,13 +4688,15 @@ function bindUI() {
     }
     updateProgress(true);
   });
-  audio.addEventListener('ended', () => next());
+  audio.addEventListener('ended', () => { if (!state.exclusiveActive) next(); });
   audio.addEventListener('play', () => {
+    if (state.exclusiveActive) return;
     state.playing = true;
     updatePlayState();
     startProgressLoop();
   });
   audio.addEventListener('pause', () => {
+    if (state.exclusiveActive) return;
     state.playing = false;
     updatePlayState();
     stopProgressLoop();
@@ -4484,8 +4704,25 @@ function bindUI() {
     saveResume(true);
   });
   audio.addEventListener('error', () => {
-    if (state.currentId && audio.src) toast('无法播放这首歌，可能是格式不受支持');
+    if (!state.exclusiveActive && state.currentId && audio.src) toast('无法播放这首歌，可能是格式不受支持');
   });
+
+  const ex = exclusiveApi();
+  if (ex) {
+    ex.onEnded(() => {
+      if (!state.exclusiveActive) return;
+      state.playing = false;
+      stopProgressLoop();
+      next();
+    });
+    ex.onError((message) => {
+      if (!state.exclusiveActive) return;
+      state.playing = false;
+      updatePlayState();
+      stopProgressLoop();
+      toast(message || '独占音频设备已断开');
+    });
+  }
 
   initMediaSession();
 }
@@ -4520,6 +4757,63 @@ function initPreferences() {
         const value = button.dataset[option];
         apply(value);
         try { localStorage.setItem(key, value); } catch (_) { }
+      });
+    });
+  }
+
+  // 桌面版：耳机独占模式（WASAPI Exclusive）
+  const audioModeButtons = $$('button[data-audio-mode]', $('#preferencesPanel'));
+  if (audioModeButtons.length) {
+    const applyAudioModeUI = (mode) => {
+      state.audioMode = mode === 'exclusive' && !!exclusiveApi() ? 'exclusive' : 'shared';
+      audioModeButtons.forEach((button) => {
+        const selected = button.dataset.audioMode === state.audioMode;
+        button.classList.toggle('active', selected);
+        button.setAttribute('aria-pressed', String(selected));
+      });
+    };
+
+    let savedMode = 'shared';
+    try { savedMode = localStorage.getItem('audioMode') || 'shared'; } catch (_) { }
+    applyAudioModeUI(savedMode === 'exclusive' ? 'exclusive' : 'shared');
+
+    audioModeButtons.forEach((button) => {
+      button.addEventListener('click', async () => {
+        const nextMode = button.dataset.audioMode === 'exclusive' ? 'exclusive' : 'shared';
+        if (nextMode === state.audioMode) return;
+
+        applyAudioModeUI(nextMode);
+        try { localStorage.setItem('audioMode', state.audioMode); } catch (_) { }
+
+        const track = currentTrack();
+        if (!track || !track.nativePath) {
+          toast(state.audioMode === 'exclusive' ? '已开启耳机独占，播放歌曲时生效' : '已关闭耳机独占');
+          return;
+        }
+
+        const pos = playbackTime();
+        const wasPlaying = state.playing;
+        const ok = await loadCurrent(track, { startSecs: pos, autoplay: wasPlaying });
+        if (state.audioMode === 'exclusive') {
+          if (ok && state.exclusiveActive) {
+            const info = state.exclusiveInfo;
+            if (info && info.outputRate && info.outputBits) {
+              const khz = info.outputRate / 1000;
+              const rateStr = Number.isInteger(khz) ? `${khz}kHz` : `${khz.toFixed(1)}kHz`;
+              toast(`已开启耳机独占 · ${info.outputBits}bit / ${rateStr}`);
+            } else {
+              toast('已开启耳机独占');
+            }
+          } else {
+            // 独占打开失败（已自动回退标准模式），把开关也回退到关闭
+            applyAudioModeUI('shared');
+            try { localStorage.setItem('audioMode', 'shared'); } catch (_) { }
+            if (ok && wasPlaying) playAudio();
+          }
+        } else {
+          if (ok && wasPlaying) playAudio();
+          toast('已切回标准输出');
+        }
       });
     });
   }
@@ -4605,6 +4899,9 @@ async function init() {
       if (root) {
         const cached = await idbGet('nativeLibraryCache').catch(() => null);
         if (cached && cached.root === root && Array.isArray(cached.tracks) && cached.tracks.length) {
+          if (typeof window.desktopShell.setLibraryRoot === 'function') {
+            await window.desktopShell.setLibraryRoot(root);
+          }
           applyNativeLibrary(root, cached.tracks, { silent: true, fromCache: true });
           await restoreResume();
           return;

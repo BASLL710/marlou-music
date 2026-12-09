@@ -215,7 +215,7 @@ fn fetch_image(name: &str, dir: &Path, stem: &str) -> Fetch {
         return Fetch::Missing;
     };
     let path = dir.join(format!("{stem}.{ext}"));
-    if fs::write(&path, &bytes).is_err() {
+    if crate::scan::write_file_atomic(&path, &bytes).is_err() {
         return Fetch::Failed;
     }
     Fetch::Found(path)

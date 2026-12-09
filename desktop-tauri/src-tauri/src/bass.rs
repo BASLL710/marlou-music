@@ -80,7 +80,10 @@ pub fn init(dir: &Path) {
         let bass_init: Option<unsafe extern "C" fn(i32, DWORD, DWORD, *mut c_void, *mut c_void) -> BOOL> =
             load_fn(&bass, b"BASS_Init\0");
         if let Some(init) = bass_init {
-            init(-1, 44100, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            // 仅使用 BASS_STREAM_DECODE 纯内存解码：device = 0 (No Sound) 不依赖物理声卡，也不占用音频设备
+            if init(0, 44100, 0, std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+                init(-1, 44100, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            }
         }
 
         // 插件：APE / DSD（Windows 安装路径可能含中文，必须用 UTF-16 + BASS_UNICODE）
@@ -197,6 +200,58 @@ impl PcmStream {
             })
         }
     }
+    pub fn read_stereo_f32(&mut self, out: &mut [f32]) -> usize {
+        let api = match API.get() {
+            Some(api) => api,
+            None => return 0,
+        };
+        let src_chans = self.chans.max(1) as usize;
+        let frames = out.len() / 2;
+        if frames == 0 {
+            return 0;
+        }
+        let needed = frames * src_chans;
+        self.scratch.resize(needed, 0.0);
+        let bytes = unsafe {
+            (api.channel_get_data)(
+                self.handle,
+                self.scratch.as_mut_ptr() as *mut c_void,
+                (needed * 4) as DWORD | BASS_DATA_FLOAT,
+            )
+        };
+        if bytes == 0 || bytes == u32::MAX {
+            return 0;
+        }
+        let got = ((bytes / 4) as usize / src_chans).min(frames);
+        for frame in 0..got {
+            let base = frame * src_chans;
+            if src_chans == 2 {
+                out[frame * 2] = self.scratch[base];
+                out[frame * 2 + 1] = self.scratch[base + 1];
+            } else if src_chans == 1 {
+                let s = self.scratch[base];
+                out[frame * 2] = s;
+                out[frame * 2 + 1] = s;
+            } else {
+                let mut left = 0.0f32;
+                let mut right = 0.0f32;
+                let mut lc = 0usize;
+                let mut rc = 0usize;
+                for ch in 0..src_chans {
+                    if ch % 2 == 0 {
+                        left += self.scratch[base + ch];
+                        lc += 1;
+                    } else {
+                        right += self.scratch[base + ch];
+                        rc += 1;
+                    }
+                }
+                out[frame * 2] = if lc > 0 { left / lc as f32 } else { 0.0 };
+                out[frame * 2 + 1] = if rc > 0 { right / rc as f32 } else { out[frame * 2] };
+            }
+        }
+        got
+    }
 }
 
 impl Read for PcmStream {
@@ -224,7 +279,8 @@ impl Read for PcmStream {
                 (needed * 4) as DWORD | BASS_DATA_FLOAT,
             )
         };
-        if bytes == 0 {
+        // BASS 出错或到达流尾时会返回 u32::MAX (-1) 或 0；必须检查 u32::MAX，否则会无限吐出旧缓冲造成爆音/死循环
+        if bytes == 0 || bytes == u32::MAX {
             return Ok(0);
         }
 
@@ -289,6 +345,10 @@ pub fn duration(path: &str) -> f64 {
             return 0.0;
         }
         let length = (api.channel_get_length)(handle, BASS_POS_BYTE);
+        if length == u64::MAX {
+            (api.stream_free)(handle);
+            return 0.0;
+        }
         let seconds = (api.channel_bytes2seconds)(handle, length);
         (api.stream_free)(handle);
         if seconds.is_finite() && seconds > 0.0 { seconds } else { 0.0 }

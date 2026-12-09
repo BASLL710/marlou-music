@@ -4,7 +4,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,50 @@ const AUDIO_EXTS: [&str; 11] = [
 ];
 const IMAGE_EXTS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "bmp"];
 const COVER_BASE_NAMES: [&str; 6] = ["cover", "folder", "front", "album", "albumart", "artwork"];
+const SKIP_DIRS: [&str; 6] = [
+    "$recycle.bin",
+    "system volume information",
+    "#recycle",
+    "@eadir",
+    "lost+found",
+    "node_modules",
+];
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/* 原子写入：多线程扫描同专辑封面时先写临时文件再 rename，避免竞争写坏图片 */
+pub fn write_file_atomic(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    if target.exists() {
+        return Ok(());
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let tmp = target.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+    fs::write(&tmp, data)?;
+    match fs::rename(&tmp, target) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            if target.exists() { Ok(()) } else { Err(err) }
+        }
+    }
+}
+
+fn should_skip_dir(entry: &walkdir::DirEntry, root: &Path) -> bool {
+    if entry.path() == root || !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry
+        .file_name()
+        .to_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    name.starts_with('.') || SKIP_DIRS.contains(&name.as_str())
+}
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -153,7 +197,84 @@ fn find_folder_cover(dir: &Path, cache: &mut HashMap<PathBuf, Option<PathBuf>>) 
     found
 }
 
+#[cfg(windows)]
+fn decode_windows_codepage(bytes: &[u8], codepage: u32) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let needed = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    String::from_utf16(&wide[..written as usize]).ok()
+}
+
+/* 自动识别 UTF-8 / UTF-16 BOM / GB18030 / GBK，解决国内 .lrc 歌词和 .cue 乱码 */
 fn decode_text(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).to_string();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    #[cfg(windows)]
+    {
+        // 54936 = GB18030, 936 = GBK
+        if let Some(text) = decode_windows_codepage(bytes, 54936)
+            .or_else(|| decode_windows_codepage(bytes, 936))
+        {
+            return text;
+        }
+    }
     String::from_utf8_lossy(bytes).to_string()
 }
 
@@ -187,7 +308,7 @@ fn parse_cue(text: &str) -> Cue {
         tracks: Vec::new(),
     };
 
-    for raw in text.lines() {
+    for raw in text.trim_start_matches('\u{feff}').lines() {
         let line = raw.trim();
         if line.is_empty() {
             continue;
@@ -200,8 +321,8 @@ fn parse_cue(text: &str) -> Cue {
             continue;
         }
 
-        if let Some(rest) = line.strip_prefix("TITLE ") {
-            let value = unquote(rest);
+        if upper.starts_with("TITLE ") {
+            let value = unquote(&line[6..]);
             match cue.tracks.last_mut() {
                 Some(track) => track.title = value,
                 None => cue.title = value,
@@ -209,8 +330,8 @@ fn parse_cue(text: &str) -> Cue {
             continue;
         }
 
-        if let Some(rest) = line.strip_prefix("PERFORMER ") {
-            let value = unquote(rest);
+        if upper.starts_with("PERFORMER ") {
+            let value = unquote(&line[10..]);
             match cue.tracks.last_mut() {
                 Some(track) => track.performer = value,
                 None => cue.performer = value,
@@ -289,22 +410,31 @@ fn read_dsd_id3(path: &Path) -> Option<id3::Tag> {
             read_id3_tag(&mut file)
         }
         "dff" => {
+            let file_len = file.metadata().ok()?.len();
             let mut header = [0u8; 12];
             file.read_exact(&mut header).ok()?;
             if &header[0..4] != b"FRM8" {
                 return None;
             }
             let mut pos = 12u64;
-            loop {
+            for _ in 0..4096 {
+                if pos + 12 > file_len {
+                    return None;
+                }
                 let mut chunk = [0u8; 12];
                 file.read_exact(&mut chunk).ok()?;
                 let size = u64::from_be_bytes(chunk[4..12].try_into().ok()?);
                 if &chunk[0..4] == b"ID3 " {
                     return read_id3_tag(&mut file);
                 }
-                pos = pos.checked_add(12)?.checked_add(size)?.checked_add(size & 1)?;
+                let next_pos = pos.checked_add(12)?.checked_add(size)?.checked_add(size & 1)?;
+                if next_pos <= pos || next_pos > file_len {
+                    return None;
+                }
+                pos = next_pos;
                 file.seek(SeekFrom::Start(pos)).ok()?;
             }
+            None
         }
         _ => None,
     }
@@ -377,9 +507,7 @@ fn read_meta(file: &Path) -> FileMeta {
                     };
                     let key = format!("{}.{}", hash_bytes(data), ext);
                     let path = dir.join(&key);
-                    if !path.exists() {
-                        let _ = fs::write(&path, data);
-                    }
+                    let _ = write_file_atomic(&path, data);
                     meta.cover_key = Some(key);
                 }
             }
@@ -413,9 +541,7 @@ fn read_meta(file: &Path) -> FileMeta {
                         let ext = if picture.mime_type == "image/png" { "png" } else { "jpg" };
                         let key = format!("{}.{}", hash_bytes(&picture.data), ext);
                         let path = dir.join(&key);
-                        if !path.exists() {
-                            let _ = fs::write(&path, &picture.data);
-                        }
+                        let _ = write_file_atomic(&path, &picture.data);
                         meta.cover_key = Some(key);
                     }
                 }
@@ -473,6 +599,7 @@ where
     let mut files: Vec<PathBuf> = WalkDir::new(&root_path)
         .follow_links(false)
         .into_iter()
+        .filter_entry(|entry| !should_skip_dir(entry, &root_path))
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_file() && is_audio(entry.path()))
         .map(|entry| entry.into_path())
@@ -710,4 +837,37 @@ where
     }
 
     tracks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_utf8_bom_utf16_and_gbk() {
+        assert_eq!(decode_text(b"\xEF\xBB\xBFhello"), "hello");
+
+        // UTF-16 LE BOM + "Hi"
+        assert_eq!(decode_text(&[0xFF, 0xFE, b'H', 0, b'i', 0]), "Hi");
+
+        // GBK bytes for "中文歌词"
+        #[cfg(windows)]
+        {
+            let gbk = [0xD6, 0xD0, 0xCE, 0xC4, 0xB8, 0xE8, 0xB4, 0xCA];
+            assert_eq!(decode_text(&gbk), "中文歌词");
+        }
+    }
+
+    #[test]
+    fn parses_case_insensitive_cue_with_bom() {
+        let raw = "\u{feff}REM DATE 1999\nperformer \"Pink Floyd\"\ntitle \"The Wall\"\n  track 01 AUDIO\n    Title \"In The Flesh?\"\n    Performer \"Pink Floyd\"\n";
+        let cue = parse_cue(raw);
+        assert_eq!(cue.date, "1999");
+        assert_eq!(cue.title, "The Wall");
+        assert_eq!(cue.performer, "Pink Floyd");
+        assert_eq!(cue.tracks.len(), 1);
+        assert_eq!(cue.tracks[0].no, 1);
+        assert_eq!(cue.tracks[0].title, "In The Flesh?");
+        assert_eq!(cue.tracks[0].performer, "Pink Floyd");
+    }
 }
