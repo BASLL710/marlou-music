@@ -999,7 +999,8 @@ function paintCover(el, url, title) {
 function coverHTML(url, title, extraClass = '') {
   if (url) {
     const sized = thumbUrlFor(url, extraClass.includes('detail-cover') ? 800 : 400);
-    return `<div class="cover ${extraClass}"><img class="cover-img" src="${esc(sized)}" loading="lazy" decoding="async" alt=""></div>`;
+    const cors = /^https?:\/\//i.test(sized) ? ' crossorigin="anonymous"' : '';
+    return `<div class="cover ${extraClass}"><img class="cover-img" src="${esc(sized)}"${cors} loading="lazy" decoding="async" alt=""></div>`;
   }
   return `<div class="cover ph ${extraClass}" style="--h:${hueFor(title || '')}"><span>${esc((title || '?').trim().charAt(0))}</span></div>`;
 }
@@ -2799,6 +2800,7 @@ function preloadLibraryCovers() {
       if (!url || seen.has(url)) return;
       seen.add(url);
       const img = new Image();
+      if (/^https?:\/\//i.test(url)) img.crossOrigin = 'anonymous';
       img.decoding = 'async';
       img.src = url;
     });

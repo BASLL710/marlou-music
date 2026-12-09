@@ -10,6 +10,7 @@ const ACCENT = '#b2432f';
 async function loadImage(url) {
   if (IN_WORKER) {
     const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return createImageBitmap(await response.blob());
   }
   return new Promise((resolve, reject) => {
