@@ -1,9 +1,10 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -25,6 +26,47 @@ fn agent() -> &'static ureq::Agent {
     })
 }
 
+const MAX_CONCURRENT_FETCHES: usize = 3;
+
+struct FetchLimiter {
+    state: Mutex<(usize, HashSet<String>)>,
+    cvar: Condvar,
+}
+
+impl FetchLimiter {
+    fn global() -> &'static Self {
+        static LIMITER: OnceLock<FetchLimiter> = OnceLock::new();
+        LIMITER.get_or_init(|| FetchLimiter {
+            state: Mutex::new((0, HashSet::new())),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn acquire(&self, key: &str) -> Option<FetchGuard> {
+        let mut guard = self.state.lock().ok()?;
+        while guard.0 >= MAX_CONCURRENT_FETCHES || guard.1.contains(key) {
+            guard = self.cvar.wait(guard).ok()?;
+        }
+        guard.0 += 1;
+        guard.1.insert(key.to_string());
+        Some(FetchGuard { key: key.to_string() })
+    }
+}
+
+struct FetchGuard {
+    key: String,
+}
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = FetchLimiter::global().state.lock() {
+            guard.0 = guard.0.saturating_sub(1);
+            guard.1.remove(&self.key);
+            FetchLimiter::global().cvar.notify_all();
+        }
+    }
+}
+
 /* 歌手头像：先看本地缓存，没有就查网易云并下载；查不到写一个 miss 标记，7 天内不再重试 */
 pub fn image_for(raw_name: &str, dir: &Path) -> Option<PathBuf> {
     let name = clean_artist_name(raw_name);
@@ -38,6 +80,16 @@ pub fn image_for(raw_name: &str, dir: &Path) -> Option<PathBuf> {
     }
 
     let miss = dir.join(format!("{stem}.miss"));
+    if is_fresh_miss(&miss) {
+        return None;
+    }
+
+    let _permit = FetchLimiter::global().acquire(&stem)?;
+
+    // 等锁期间可能已被并发请求写入缓存，再检查一次
+    if let Some(path) = cached_image(dir, &stem) {
+        return Some(path);
+    }
     if is_fresh_miss(&miss) {
         return None;
     }

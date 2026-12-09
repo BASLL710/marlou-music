@@ -17,11 +17,23 @@ fn server_port(state: State<'_, AppState>) -> u16 {
 }
 
 #[tauri::command]
-fn pick_folder() -> Option<String> {
-    rfd::FileDialog::new()
-        .set_title("选择音乐文件夹")
-        .pick_folder()
-        .map(|path| path.to_string_lossy().to_string())
+async fn pick_folder() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("选择音乐文件夹")
+            .pick_folder()
+            .map(|path| path.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+async fn read_track_lyrics(path: String) -> String {
+    tauri::async_runtime::spawn_blocking(move || scan::read_lyrics_for_file(&path))
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -41,12 +53,24 @@ fn window_min(win: WebviewWindow) {
 }
 
 #[tauri::command]
-fn window_toggle_max(win: WebviewWindow) {
+fn window_toggle_max(win: WebviewWindow) -> bool {
     if win.is_maximized().unwrap_or(false) {
         let _ = win.unmaximize();
+        false
     } else {
         let _ = win.maximize();
+        true
     }
+}
+
+#[tauri::command]
+fn window_is_maximized(win: WebviewWindow) -> bool {
+    win.is_maximized().unwrap_or(false)
+}
+
+#[tauri::command]
+fn window_start_dragging(win: WebviewWindow) {
+    let _ = win.start_dragging();
 }
 
 #[tauri::command]
@@ -63,8 +87,11 @@ fn main() {
             server_port,
             pick_folder,
             scan_library,
+            read_track_lyrics,
             window_min,
             window_toggle_max,
+            window_is_maximized,
+            window_start_dragging,
             window_close
         ])
         .setup(|app| {

@@ -5,7 +5,8 @@ use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use id3::TagLike;
 use lofty::file::{AudioFile, TaggedFileExt};
@@ -366,7 +367,6 @@ fn read_meta(file: &Path) -> FileMeta {
             meta.track_no = tag.track().unwrap_or(0);
             meta.disc_no = tag.disk().unwrap_or(0);
             meta.composer = tag.get_string(&ItemKey::Composer).unwrap_or("").to_string();
-            meta.embedded_lyrics = tag.get_string(&ItemKey::Lyrics).unwrap_or("").to_string();
 
             if let Some(picture) = tag.pictures().first() {
                 if let Some(dir) = COVERS_DIR.get() {
@@ -434,6 +434,33 @@ fn read_meta(file: &Path) -> FileMeta {
     meta
 }
 
+/* 播放时按需读取单首歌曲的同名 .lrc 或内嵌歌词，避免扫描阶段把所有歌词塞进 IPC */
+pub fn read_lyrics_for_file(path: &str) -> String {
+    let file = Path::new(path);
+    if !file.is_file() {
+        return String::new();
+    }
+
+    let lrc_path = file.with_extension("lrc");
+    if let Ok(bytes) = fs::read(&lrc_path) {
+        let text = decode_text(&bytes);
+        if !text.trim().is_empty() {
+            return text;
+        }
+    }
+
+    if let Ok(tagged) = read_from_path(file) {
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            let embedded = tag.get_string(&ItemKey::Lyrics).unwrap_or("").to_string();
+            if !embedded.trim().is_empty() {
+                return embedded;
+            }
+        }
+    }
+
+    String::new()
+}
+
 pub fn scan_with_progress<F>(root: &str, progress: F) -> Vec<Track>
 where
     F: Fn(usize, usize) + Sync,
@@ -457,19 +484,43 @@ where
         return Vec::new();
     }
 
-    // 标签读取是主要耗时，按 CPU 核数并行
+    // 限制并行线程数：给 WebView2 和系统 UI 留出核心，扫描大曲库时界面不卡死
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).clamp(1, 6))
+        .unwrap_or(2);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+
     let counter = AtomicUsize::new(0);
-    let metas: Vec<FileMeta> = files
-        .par_iter()
-        .map(|file| {
-            let meta = read_meta(file);
-            let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
-            if done % 16 == 0 || done == total {
+    let last_emit = Mutex::new(Instant::now() - Duration::from_secs(1));
+    let emit_progress = |done: usize| {
+        if done == total {
+            progress(done, total);
+            return;
+        }
+        if let Ok(mut guard) = last_emit.try_lock() {
+            if guard.elapsed() >= Duration::from_millis(80) {
+                *guard = Instant::now();
                 progress(done, total);
             }
-            meta
-        })
-        .collect();
+        }
+    };
+
+    let run_scan = || {
+        files
+            .par_iter()
+            .map(|file| {
+                let meta = read_meta(file);
+                let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
+                emit_progress(done);
+                meta
+            })
+            .collect::<Vec<FileMeta>>()
+    };
+
+    let metas: Vec<FileMeta> = match pool {
+        Ok(pool) => pool.install(run_scan),
+        Err(_) => run_scan(),
+    };
 
     let mut by_dir: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     for file in &files {
@@ -623,12 +674,8 @@ where
         let needs_convert = matches!(ext.as_str(), "ape" | "dsf" | "dff");
 
 
-        // 同目录 .lrc
-        let mut lyrics = String::new();
-        let lrc_path = file.with_extension("lrc");
-        if let Ok(bytes) = fs::read(&lrc_path) {
-            lyrics = decode_text(&bytes);
-        }
+        // 歌词改为播放时通过 read_track_lyrics 按需读取，避免扫描阶段读盘和塞爆 IPC
+        let lyrics = String::new();
 
         let cover_path = if cover_key.is_none() {
             find_folder_cover(&dir, &mut cover_cache).map(|path| path.to_string_lossy().to_string())

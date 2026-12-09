@@ -446,9 +446,9 @@ html:not(.desktop) .desktop-only { display: none; }
 .topbar.scrolled {
   padding-top: 20px;
   padding-bottom: 14px;
-  background: rgba(var(--bg-rgb), 0.78);
+  background: rgba(var(--bg-rgb), 0.84);
   box-shadow: 0 1px 0 var(--line);
-  backdrop-filter: blur(18px) saturate(1.1);
+  backdrop-filter: blur(12px) saturate(1.08);
 }
 
 .topbar-heading { display: flex; align-items: baseline; gap: 14px; width: fit-content; }
@@ -510,8 +510,19 @@ html:not(.desktop) .desktop-only { display: none; }
 .album-card {
   cursor: pointer;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 250px;
   animation: rise 0.5s var(--ease) backwards;
   animation-delay: calc(var(--i, 0) * 24ms);
+}
+
+.cover-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  border-radius: inherit;
+  pointer-events: none;
 }
 
 .cover-wrap {
@@ -570,10 +581,9 @@ html:not(.desktop) .desktop-only { display: none; }
   display: grid;
   place-items: center;
   border-radius: 50%;
-  background: rgba(var(--panel-rgb), 0.95);
+  background: rgba(var(--panel-rgb), 0.96);
   color: var(--accent-deep);
   box-shadow: 0 8px 20px -8px rgba(38, 37, 33, 0.42);
-  backdrop-filter: blur(10px);
   opacity: 0;
   transform: translateY(6px) scale(0.86);
   transition: opacity 0.3s, transform 0.5s var(--ease-spring), background 0.2s, color 0.2s;
@@ -628,6 +638,8 @@ html:not(.desktop) .desktop-only { display: none; }
   min-width: 0;
   text-align: center;
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
   animation: rise 0.5s var(--ease) backwards;
   animation-delay: calc(var(--i, 0) * 24ms);
 }
@@ -636,6 +648,7 @@ html:not(.desktop) .desktop-only { display: none; }
   width: 118px;
   aspect-ratio: 1;
   border-radius: 50%;
+  overflow: hidden;
   background-size: cover;
   background-position: center;
   background-color: #e8e3d8;
@@ -940,8 +953,8 @@ body.is-playing .eq i { animation-play-state: running; }
   gap: 24px;
   padding: 0 26px;
   border-top: 1px solid var(--line);
-  background: rgba(var(--panel-rgb), 0.86);
-  backdrop-filter: blur(18px);
+  background: rgba(var(--panel-rgb), 0.92);
+  backdrop-filter: blur(12px);
 }
 
 .pb-track { display: flex; align-items: center; gap: 13px; min-width: 0; cursor: pointer; }
@@ -1134,7 +1147,7 @@ input[type="range"]:hover::-moz-range-thumb { transform: scale(1); }
   flex-direction: column;
   border-left: 1px solid var(--line);
   background: rgba(var(--panel-rgb), 0.97);
-  backdrop-filter: blur(24px);
+  backdrop-filter: blur(16px);
   box-shadow: -14px 0 40px -28px rgba(38, 37, 33, 0.32);
   transform: translateX(102%);
   transition: transform 0.32s var(--ease-spring), visibility 0.32s;
@@ -1185,8 +1198,8 @@ input[type="range"]:hover::-moz-range-thumb { transform: scale(1); }
   z-index: 55;
   display: flex;
   flex-direction: column;
-  background: rgba(var(--bg-rgb), 0.66);
-  backdrop-filter: blur(34px) saturate(1.15);
+  background: rgba(var(--bg-rgb), 0.78);
+  backdrop-filter: blur(20px) saturate(1.1);
   opacity: 0;
   visibility: hidden;
   transition: opacity 0.32s var(--ease), visibility 0.32s;
@@ -1426,10 +1439,16 @@ input[type="range"]:hover::-moz-range-thumb { transform: scale(1); }
 .np-bg {
   position: absolute;
   inset: -12%;
-  filter: blur(90px) saturate(1.05) brightness(0.72);
+  filter: blur(48px) saturate(1.05) brightness(0.72);
   opacity: 0.48;
-  transform: scale(1.15);
+  transform: scale(1.12);
+  contain: strict;
   transition: opacity 0.9s var(--ease);
+}
+
+.nowplaying:not(.show) .np-bg,
+.nowplaying:not(.show) .np-tint {
+  display: none;
 }
 
 /* 从封面主色生成的环境光，单独一层方便切歌时交叉淡入 */
@@ -1538,7 +1557,7 @@ body.is-playing .nowplaying.show .np-bg { animation-play-state: running; }
   background: rgba(16, 18, 21, 0.78);
   background: color-mix(in srgb, var(--np-base, #12100e) 76%, transparent);
   color: #f6f2ea;
-  backdrop-filter: blur(30px) saturate(1.25);
+  backdrop-filter: blur(18px) saturate(1.15);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 30px 80px -30px rgba(0, 0, 0, 0.72);
   opacity: 0;
   visibility: hidden;
@@ -2173,9 +2192,18 @@ html.vt-nav::view-transition-new(main) { animation: vtIn 0.3s var(--ease) both; 
 
 /* 这些区域可以拖动窗口；刻意避开右上角的窗口按钮 */
 html.desktop .sidebar-brand,
+html.desktop .topbar,
 html.desktop .topbar-heading,
+html.desktop .np-top,
 html.desktop .np-left {
   -webkit-app-region: drag;
+  user-select: none;
+}
+
+html.desktop .sidebar-brand img,
+html.desktop .topbar-title,
+html.desktop .topbar-kicker {
+  user-select: none;
 }
 
 /* 里面的按钮保持可点 */

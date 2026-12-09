@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 use percent_encoding::percent_decode_str;
@@ -11,6 +12,11 @@ use crate::artists;
 use crate::bass;
 
 static COVERS_DIR: OnceLock<PathBuf> = OnceLock::new();
+static PCM_INFO_CACHE: OnceLock<Mutex<HashMap<String, (u32, u16)>>> = OnceLock::new();
+
+fn pcm_info_cache() -> &'static Mutex<HashMap<String, (u32, u16)>> {
+    PCM_INFO_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub fn set_covers_dir(dir: PathBuf) {
     let _ = COVERS_DIR.set(dir);
@@ -189,11 +195,17 @@ fn serve_file(request: Request, url: &str) -> io::Result<()> {
     file.seek(SeekFrom::Start(start))?;
     let length = end.saturating_sub(start) + 1;
 
+    let mime = mime_for(&file_path);
     let mut headers = vec![
-        Header::from_bytes(&b"Content-Type"[..], mime_for(&file_path).as_bytes()).unwrap(),
+        Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()).unwrap(),
         Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
         Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
     ];
+    if mime.starts_with("image/") {
+        headers.push(
+            Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=86400"[..]).unwrap(),
+        );
+    }
     if partial {
         headers.push(
             Header::from_bytes(
@@ -249,6 +261,7 @@ fn serve_cover(request: Request, url: &str) -> io::Result<()> {
     let headers = vec![
         Header::from_bytes(&b"Content-Type"[..], mime_for(&file_path).as_bytes()).unwrap(),
         Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+        Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
     ];
 
     request.respond(Response::new(
@@ -274,7 +287,19 @@ fn serve_artist(request: Request, url: &str) -> io::Result<()> {
 
     let file_path = match artists::image_for(&name, dir) {
         Some(path) => path,
-        None => return request.respond(Response::empty(StatusCode(404))),
+        None => {
+            let headers = vec![
+                Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+                Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=600"[..]).unwrap(),
+            ];
+            return request.respond(Response::new(
+                StatusCode(404),
+                headers,
+                io::empty(),
+                Some(0),
+                None,
+            ));
+        }
     };
 
     let data = match fs::read(&file_path) {
@@ -361,15 +386,29 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
         return request.respond(Response::empty(StatusCode(404)));
     }
 
-    // 先按 44.1k/2ch 估算总长度，拿到实际采样率后再修正
-    let probe = match bass::PcmStream::open(&path, 0.0) {
-        Some(stream) => stream,
-        None => return request.respond(Response::empty(StatusCode(404))),
-    };
+    // 缓存已探测过的采样率/声道，拖动进度条 Range 请求时不必重复打开两次 BASS 流
+    let cached_info = pcm_info_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&path).copied());
 
-    let rate = probe.freq;
-    let chans = probe.chans.min(2).max(1) as u16;
-    drop(probe);
+    let (rate, chans, mut reusable_stream) = if let Some((r, c)) = cached_info {
+        (r, c, None)
+    } else {
+        let probe = match bass::PcmStream::open(&path, 0.0) {
+            Some(stream) => stream,
+            None => return request.respond(Response::empty(StatusCode(404))),
+        };
+        let r = probe.freq;
+        let c = probe.chans.min(2).max(1) as u16;
+        if let Ok(mut map) = pcm_info_cache().lock() {
+            if map.len() > 256 {
+                map.clear();
+            }
+            map.insert(path.clone(), (r, c));
+        }
+        (r, c, Some(probe))
+    };
 
     let bytes_per_sec = rate as u64 * chans as u64 * 2;
     let data_size = (duration * bytes_per_sec as f64).round() as u64;
@@ -403,9 +442,17 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
         0.0
     };
 
-    let stream = match bass::PcmStream::open(&path, offset_seconds) {
-        Some(stream) => stream,
-        None => return request.respond(Response::empty(StatusCode(404))),
+    let stream = if offset_seconds <= 0.05 {
+        match reusable_stream.take().or_else(|| bass::PcmStream::open(&path, 0.0)) {
+            Some(stream) => stream,
+            None => return request.respond(Response::empty(StatusCode(404))),
+        }
+    } else {
+        drop(reusable_stream);
+        match bass::PcmStream::open(&path, offset_seconds) {
+            Some(stream) => stream,
+            None => return request.respond(Response::empty(StatusCode(404))),
+        }
     };
 
     let header = if start < 44 {
