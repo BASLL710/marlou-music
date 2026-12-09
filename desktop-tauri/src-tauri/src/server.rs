@@ -1,10 +1,13 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 
+use image::imageops::FilterType;
 use percent_encoding::percent_decode_str;
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
@@ -154,6 +157,122 @@ impl Read for RangeReader {
     }
 }
 
+fn parse_thumb_width(url: &str) -> Option<u32> {
+    query_param(url, "w")
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|w| w.clamp(64, 1200))
+}
+
+fn thumb_cache_path(source: &Path, width: u32) -> Option<PathBuf> {
+    let dir = COVERS_DIR.get()?.join("thumbs");
+    let _ = fs::create_dir_all(&dir);
+    let meta = fs::metadata(source).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut hasher = DefaultHasher::new();
+    source.to_string_lossy().hash(&mut hasher);
+    meta.len().hash(&mut hasher);
+    mtime.hash(&mut hasher);
+    width.hash(&mut hasher);
+    Some(dir.join(format!("{:016x}_{width}.jpg", hasher.finish())))
+}
+
+/* 生成或读取封面缩略图：避免把 3~10MB 超高分辨率原图直接塞给 200px 卡片导致 WebView2 显存爆表卡死 */
+fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Result<()> {
+    let cache_path = thumb_cache_path(source, width);
+    if let Some(ref cp) = cache_path {
+        if let Ok(cached) = fs::read(cp) {
+            let len = cached.len();
+            let headers = vec![
+                Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap(),
+                Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+                Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
+            ];
+            return request.respond(Response::new(
+                StatusCode(200),
+                headers,
+                io::Cursor::new(cached),
+                Some(len),
+                None,
+            ));
+        }
+    }
+
+    let raw = match fs::read(source) {
+        Ok(data) => data,
+        Err(_) => return request.respond(Response::empty(StatusCode(404))),
+    };
+
+    // 已经很小的图直接返回，省去解码重编码
+    if raw.len() <= 120 * 1024 {
+        let len = raw.len();
+        let headers = vec![
+            Header::from_bytes(&b"Content-Type"[..], mime_for(source).as_bytes()).unwrap(),
+            Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+            Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
+        ];
+        return request.respond(Response::new(
+            StatusCode(200),
+            headers,
+            io::Cursor::new(raw),
+            Some(len),
+            None,
+        ));
+    }
+
+    let resized_bytes = image::load_from_memory(&raw).ok().and_then(|img| {
+        let thumb = if img.width() > width || img.height() > width {
+            img.resize(width, width, FilterType::Triangle)
+        } else {
+            img
+        };
+        let mut out = Vec::with_capacity(32 * 1024);
+        let rgb = thumb.to_rgb8();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+        enc.encode_image(&rgb).ok()?;
+        Some(out)
+    });
+
+    if let Some(bytes) = resized_bytes {
+        if let Some(ref cp) = cache_path {
+            let _ = fs::write(cp, &bytes);
+        }
+        let len = bytes.len();
+        let headers = vec![
+            Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap(),
+            Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+            Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
+        ];
+        return request.respond(Response::new(
+            StatusCode(200),
+            headers,
+            io::Cursor::new(bytes),
+            Some(len),
+            None,
+        ));
+    }
+
+    // 解码失败兜底返回原图
+    let len = raw.len();
+    let headers = vec![
+        Header::from_bytes(&b"Content-Type"[..], mime_for(source).as_bytes()).unwrap(),
+        Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+        Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=86400"[..]).unwrap(),
+    ];
+    request.respond(Response::new(
+        StatusCode(200),
+        headers,
+        io::Cursor::new(raw),
+        Some(len),
+        None,
+    ))
+}
+
 fn serve_file(request: Request, url: &str) -> io::Result<()> {
     let path = match query_param(url, "path") {
         Some(value) => value,
@@ -161,6 +280,11 @@ fn serve_file(request: Request, url: &str) -> io::Result<()> {
     };
 
     let file_path = PathBuf::from(&path);
+    if let Some(width) = parse_thumb_width(url) {
+        if mime_for(&file_path).starts_with("image/") {
+            return serve_resized_image(request, &file_path, width);
+        }
+    }
     let meta = match fs::metadata(&file_path) {
         Ok(meta) => meta,
         Err(_) => return request.respond(Response::empty(StatusCode(404))),
@@ -252,6 +376,10 @@ fn serve_cover(request: Request, url: &str) -> io::Result<()> {
     }
 
     let file_path = dir.join(safe_name);
+    if let Some(width) = parse_thumb_width(url) {
+        return serve_resized_image(request, &file_path, width);
+    }
+
     let data = match fs::read(&file_path) {
         Ok(data) => data,
         Err(_) => return request.respond(Response::empty(StatusCode(404))),

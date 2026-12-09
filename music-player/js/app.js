@@ -15,6 +15,14 @@ const coverUrlForKey = (key) => `${nativeMediaBase}/cover?key=${encodeURICompone
 const pcmUrlFor = (filePath, duration) => `${nativeMediaBase}/pcm?path=${encodeURIComponent(filePath)}&dur=${duration}`;
 const artistImageUrl = (name) => `${nativeMediaBase}/artist?name=${encodeURIComponent(name)}`;
 
+/* 桌面端本地封面自动请求缩放后的缩略图，避免 200px 卡片解码 4MB 原图撑爆显存 */
+function thumbUrlFor(url, width = 400) {
+  if (!url || !nativeMediaBase || !url.startsWith(nativeMediaBase)) return url;
+  if (url.includes('&w=') || url.includes('?w=')) return url;
+  if (!url.includes('/cover?') && !url.includes('/media?')) return url;
+  return `${url}&w=${width}`;
+}
+
 /* Tauri 用本地 HTTP + 命令接口，这里包一层 desktopShell */
 async function setupTauriShell() {
   const tauri = window.__TAURI__;
@@ -954,7 +962,8 @@ function paintCover(el, url, title) {
 
 function coverHTML(url, title, extraClass = '') {
   if (url) {
-    return `<div class="cover ${extraClass}"><img class="cover-img" src="${esc(url)}" loading="lazy" decoding="async" alt=""></div>`;
+    const sized = thumbUrlFor(url, extraClass.includes('detail-cover') ? 800 : 400);
+    return `<div class="cover ${extraClass}"><img class="cover-img" src="${esc(sized)}" loading="lazy" decoding="async" alt=""></div>`;
   }
   return `<div class="cover ph ${extraClass}" style="--h:${hueFor(title || '')}"><span>${esc((title || '?').trim().charAt(0))}</span></div>`;
 }
@@ -1069,6 +1078,7 @@ function renderArtists() {
     </article>`).join('');
 
   refs.content.innerHTML = `<div class="artist-grid">${cards}</div>`;
+  loadArtistImages();
 }
 
 function renderArtistDetail() {
@@ -1526,11 +1536,11 @@ function updateNowPlaying(track) {
   const artist = artistNameOf(track);
   paintedTrackId = track.id;
 
-  paintCover(refs.pbCover, track.coverUrl, track.title);
+  paintCover(refs.pbCover, thumbUrlFor(track.coverUrl, 200), track.title);
   refs.pbTitle.textContent = track.title;
   refs.pbArtist.textContent = artist;
 
-  paintCover(refs.npCover, track.coverUrl, track.title);
+  paintCover(refs.npCover, thumbUrlFor(track.coverUrl, 800), track.title);
   refs.npTitle.textContent = track.title;
   refs.npArtist.textContent = track.album ? `${artist} · ${track.album}` : artist;
   refs.npQuality.textContent = formatQuality(track);
@@ -1544,8 +1554,9 @@ function updateNowPlaying(track) {
   }
 
   if (track.coverUrl) {
-    preloadCover(track.coverUrl);
-    setNpBackground(`url("${track.coverUrl}")`);
+    const bgUrl = thumbUrlFor(track.coverUrl, 400);
+    preloadCover(thumbUrlFor(track.coverUrl, 800));
+    setNpBackground(`url("${bgUrl}")`);
   } else {
     const h = hueFor(track.title);
     setNpBackground(`linear-gradient(145deg, hsl(${h}, 30%, 20%), hsl(${(h + 30) % 360}, 26%, 9%))`, h);
@@ -2280,7 +2291,7 @@ async function fillPipSketches(albums, arts) {
     }
 
     try {
-      const url = await sketchCover(album.coverUrl);
+      const url = await sketchCover(thumbUrlFor(album.coverUrl, 400));
       if (!holder.isConnected) continue;
       if (!url) {
         placeholder();
@@ -2571,13 +2582,13 @@ async function rescanNative() {
   }
 }
 
-/* 预加载封面，视图切换时快照里直接有图，不会先白一下 */
+/* 预加载首屏少量缩略图，避免和滚动时的图片解码争抢资源 */
 function preloadLibraryCovers() {
-  // 只预热首屏附近的少量封面：整库预加载会在滚动时和图片解码抢资源，反而更卡
   const seen = new Set();
   const urls = [];
-  state.albums.slice(0, 24).forEach((album) => { if (album.coverUrl) urls.push(album.coverUrl); });
-  state.artists.slice(0, 12).forEach((artist) => { if (artist.coverUrl) urls.push(artist.coverUrl); });
+  state.albums.slice(0, 12).forEach((album) => {
+    if (album.coverUrl) urls.push(thumbUrlFor(album.coverUrl, 400));
+  });
 
   const run = () => {
     urls.forEach((url) => {
@@ -2667,7 +2678,6 @@ function applyNativeLibrary(root, nativeTracks, { silent = false, fromCache = fa
   renderLibraryInfo();
   render();
   preloadLibraryCovers();
-  loadArtistImages();
   if (!silent) toast(`已载入 ${state.tracks.length} 首歌曲`);
 }
 
@@ -4339,8 +4349,13 @@ function bindUI() {
     });
   });
 
+  let topbarScrolled = false;
   refs.main.addEventListener('scroll', () => {
-    refs.topbar.classList.toggle('scrolled', refs.main.scrollTop > 6);
+    const scrolled = refs.main.scrollTop > 6;
+    if (scrolled !== topbarScrolled) {
+      topbarScrolled = scrolled;
+      refs.topbar.classList.toggle('scrolled', scrolled);
+    }
   }, { passive: true });
 
   refs.content.addEventListener('click', onContentClick);
