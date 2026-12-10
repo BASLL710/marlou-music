@@ -616,6 +616,9 @@ enum Cmd {
         autoplay: bool,
         reply: mpsc::Sender<Result<ExclusiveLoadInfo, String>>,
     },
+    PreloadNext {
+        path: Option<String>,
+    },
     Play {
         reply: mpsc::Sender<Result<(), String>>,
     },
@@ -633,6 +636,8 @@ struct SharedAtomics {
     duration_bits: AtomicU64,
     volume_bits: AtomicU32,
     muted: AtomicBool,
+    gapless_enabled: AtomicBool,
+    soft_fade_enabled: AtomicBool,
     output_rate: AtomicU32,
     output_bits: AtomicU32,
     bit_perfect: AtomicBool,
@@ -648,6 +653,8 @@ impl SharedAtomics {
             duration_bits: AtomicU64::new(0.0f64.to_bits()),
             volume_bits: AtomicU32::new(0.8f32.to_bits()),
             muted: AtomicBool::new(false),
+            gapless_enabled: AtomicBool::new(false),
+            soft_fade_enabled: AtomicBool::new(false),
             output_rate: AtomicU32::new(0),
             output_bits: AtomicU32::new(0),
             bit_perfect: AtomicBool::new(false),
@@ -731,12 +738,21 @@ fn run_engine(rx: mpsc::Receiver<Cmd>, shared: Arc<SharedAtomics>) {
     let _ = wasapi::initialize_mta();
 
     let mut current_path: Option<String> = None;
+    let mut next_path: Option<String> = None;
+    let mut preloaded_next: Option<(String, AudioDecoder)> = None;
+    let mut preload_attempted = false;
+
     let mut decoder: Option<AudioDecoder> = None;
     let mut session: Option<WasapiSession> = None;
     let mut resampler: Option<LinearResampler> = None;
     let mut played_frames: u64 = 0;
     let mut base_secs: f64 = 0.0;
     let mut eof_drain_buffers: u8 = 0;
+
+    // 柔和淡入/淡出状态（仅在 soft_fade_enabled == true 时启用）
+    let mut fade_gain: f32 = 1.0;
+    let mut fade_step: f32 = 0.0;
+    let mut fading_out_to_pause = false;
 
     let mut float_buf: Vec<f32> = Vec::new();
     let mut byte_buf: Vec<u8> = Vec::new();
@@ -779,12 +795,18 @@ fn run_engine(rx: mpsc::Receiver<Cmd>, shared: Arc<SharedAtomics>) {
                 &shared,
                 &start_session,
                 &mut current_path,
+                &mut next_path,
+                &mut preloaded_next,
+                &mut preload_attempted,
                 &mut decoder,
                 &mut session,
                 &mut resampler,
                 &mut played_frames,
                 &mut base_secs,
                 &mut eof_drain_buffers,
+                &mut fade_gain,
+                &mut fade_step,
+                &mut fading_out_to_pause,
             );
             continue;
         }
@@ -796,12 +818,18 @@ fn run_engine(rx: mpsc::Receiver<Cmd>, shared: Arc<SharedAtomics>) {
                 &shared,
                 &start_session,
                 &mut current_path,
+                &mut next_path,
+                &mut preloaded_next,
+                &mut preload_attempted,
                 &mut decoder,
                 &mut session,
                 &mut resampler,
                 &mut played_frames,
                 &mut base_secs,
                 &mut eof_drain_buffers,
+                &mut fade_gain,
+                &mut fade_step,
+                &mut fading_out_to_pause,
             );
             if session.is_none() {
                 break;
@@ -819,6 +847,7 @@ fn run_engine(rx: mpsc::Receiver<Cmd>, shared: Arc<SharedAtomics>) {
             Err(err) => {
                 let msg = friendly_wasapi_error(&err.to_string());
                 session = None;
+                fading_out_to_pause = false;
                 shared.playing.store(false, Ordering::Relaxed);
                 emit_event("exclusive-error", serde_json::json!({ "message": msg }));
                 continue;
@@ -832,12 +861,18 @@ fn run_engine(rx: mpsc::Receiver<Cmd>, shared: Arc<SharedAtomics>) {
                 &shared,
                 &start_session,
                 &mut current_path,
+                &mut next_path,
+                &mut preloaded_next,
+                &mut preload_attempted,
                 &mut decoder,
                 &mut session,
                 &mut resampler,
                 &mut played_frames,
                 &mut base_secs,
                 &mut eof_drain_buffers,
+                &mut fade_gain,
+                &mut fade_step,
+                &mut fading_out_to_pause,
             );
             if session.is_none() {
                 break;
@@ -850,20 +885,105 @@ fn run_engine(rx: mpsc::Receiver<Cmd>, shared: Arc<SharedAtomics>) {
             continue;
         };
 
+        // 0ms 无缝连播：开启且接近曲尾 3 秒时预热下一首解码器
+        if shared.gapless_enabled.load(Ordering::Relaxed)
+            && !preload_attempted
+            && preloaded_next.is_none()
+            && !fading_out_to_pause
+        {
+            let dur = shared.duration();
+            let pos = shared.pos();
+            if dur > 0.0 && dur - pos <= 3.5 {
+                if let Some(ref np) = next_path {
+                    preload_attempted = true;
+                    if let Ok(next_dec) = AudioDecoder::open(np, 0.0) {
+                        preloaded_next = Some((np.clone(), next_dec));
+                    }
+                }
+            }
+        }
+
         let frames = sess.buffer_frames;
         if float_buf.len() < frames * 2 {
             float_buf.resize(frames * 2, 0.0);
         }
 
-        let got = if eof_drain_buffers > 0 {
+        let mut got = if eof_drain_buffers > 0 {
             0
         } else {
             rs.read_frames(dec, &mut float_buf[..frames * 2])
         };
 
+        // 0ms 无缝连播：当前曲目到达 EOF 且下一首已预热，在同一缓冲区里无缝衔接！
+        let mut gapless_switched = false;
+        let mut next_frames_written = 0usize;
+        if got < frames
+            && eof_drain_buffers == 0
+            && !fading_out_to_pause
+            && shared.gapless_enabled.load(Ordering::Relaxed)
+        {
+            if let Some((np, next_dec)) = preloaded_next.take() {
+                let next_src_rate = next_dec.sample_rate().max(8000);
+                let next_dur = next_dec.duration();
+                **dec = next_dec;
+                **rs = LinearResampler::new(next_src_rate, sess.output_rate);
+                current_path = Some(np.clone());
+                next_path = None;
+                preload_attempted = false;
+                base_secs = 0.0;
+                eof_drain_buffers = 0;
+
+                let remain = frames - got;
+                if remain > 0 {
+                    next_frames_written = rs.read_frames(dec, &mut float_buf[got * 2..frames * 2]);
+                    got += next_frames_written;
+                }
+                let bp = sess.output_rate == next_src_rate;
+                shared.bit_perfect.store(bp, Ordering::Relaxed);
+                shared.set_duration(next_dur);
+                shared.set_pos(next_frames_written as f64 / sess.output_rate.max(1) as f64);
+                played_frames = next_frames_written as u64;
+                gapless_switched = true;
+
+                emit_event(
+                    "exclusive-advanced",
+                    serde_json::json!({
+                        "path": np,
+                        "duration": next_dur,
+                        "sampleRate": next_src_rate,
+                        "outputRate": sess.output_rate,
+                        "outputBits": sess.pack.valid_bits(),
+                        "bitPerfect": bp,
+                        "deviceName": sess.device_name
+                    }),
+                );
+            }
+        }
+
         if got < frames {
             for s in &mut float_buf[got * 2..frames * 2] {
                 *s = 0.0;
+            }
+        }
+
+        // 应用柔和淡入 / 淡出包络（仅当开启柔和淡出时有非零 fade_step）
+        let mut finish_fade_pause = false;
+        if fade_step != 0.0 || (fade_gain - 1.0).abs() > 1e-6 {
+            for f in 0..frames {
+                let g = fade_gain.clamp(0.0, 1.0);
+                float_buf[f * 2] *= g;
+                float_buf[f * 2 + 1] *= g;
+                fade_gain = (fade_gain + fade_step).clamp(0.0, 1.0);
+                if fade_step > 0.0 && fade_gain >= 1.0 {
+                    fade_gain = 1.0;
+                    fade_step = 0.0;
+                } else if fade_step < 0.0 && fade_gain <= 0.0 {
+                    fade_gain = 0.0;
+                    fade_step = 0.0;
+                    if fading_out_to_pause {
+                        finish_fade_pause = true;
+                    }
+                }
             }
         }
 
@@ -873,8 +993,23 @@ fn run_engine(rx: mpsc::Receiver<Cmd>, shared: Arc<SharedAtomics>) {
         if let Err(err) = sess.render.write_to_device(frames, &byte_buf, None) {
             let msg = friendly_wasapi_error(&err.to_string());
             session = None;
+            fading_out_to_pause = false;
             shared.playing.store(false, Ordering::Relaxed);
             emit_event("exclusive-error", serde_json::json!({ "message": msg }));
+            continue;
+        }
+
+        if finish_fade_pause {
+            session = None;
+            resampler = None;
+            fading_out_to_pause = false;
+            fade_gain = 1.0;
+            fade_step = 0.0;
+            shared.playing.store(false, Ordering::Relaxed);
+            continue;
+        }
+
+        if gapless_switched {
             continue;
         }
 
@@ -905,12 +1040,18 @@ fn handle_cmd<F>(
     shared: &Arc<SharedAtomics>,
     start_session: &F,
     current_path: &mut Option<String>,
+    next_path: &mut Option<String>,
+    preloaded_next: &mut Option<(String, AudioDecoder)>,
+    preload_attempted: &mut bool,
     decoder: &mut Option<AudioDecoder>,
     session: &mut Option<WasapiSession>,
     resampler: &mut Option<LinearResampler>,
     played_frames: &mut u64,
     base_secs: &mut f64,
     eof_drain_buffers: &mut u8,
+    fade_gain: &mut f32,
+    fade_step: &mut f32,
+    fading_out_to_pause: &mut bool,
 ) where
     F: Fn(&AudioDecoder, &Arc<SharedAtomics>) -> Result<(WasapiSession, LinearResampler), String>,
 {
@@ -924,9 +1065,14 @@ fn handle_cmd<F>(
             *session = None;
             *resampler = None;
             *decoder = None;
+            *preloaded_next = None;
+            *preload_attempted = false;
             *played_frames = 0;
             *base_secs = start_secs.max(0.0);
             *eof_drain_buffers = 0;
+            *fade_gain = 1.0;
+            *fade_step = 0.0;
+            *fading_out_to_pause = false;
             shared.playing.store(false, Ordering::Relaxed);
 
             match AudioDecoder::open(&path, start_secs) {
@@ -980,8 +1126,21 @@ fn handle_cmd<F>(
                 }
             }
         }
+        Cmd::PreloadNext { path } => {
+            if *next_path != path {
+                *next_path = path;
+                *preloaded_next = None;
+                *preload_attempted = false;
+            }
+        }
         Cmd::Play { reply } => {
             if session.is_some() {
+                // 如果正在淡出暂停途中又按播放，直接柔和淡入回去
+                *fading_out_to_pause = false;
+                if *fade_gain < 0.999 {
+                    let rate = session.as_ref().map(|s| s.output_rate).unwrap_or(48000).max(8000);
+                    *fade_step = 1.0 / (rate as f32 * 0.18);
+                }
                 shared.playing.store(true, Ordering::Relaxed);
                 let _ = reply.send(Ok(()));
                 return;
@@ -1008,10 +1167,18 @@ fn handle_cmd<F>(
             *base_secs = pos;
             *played_frames = 0;
             *eof_drain_buffers = 0;
+            *fading_out_to_pause = false;
             shared.set_pos(pos);
 
             match start_session(dec, shared) {
                 Ok((sess, rs)) => {
+                    if shared.soft_fade_enabled.load(Ordering::Relaxed) {
+                        *fade_gain = 0.0;
+                        *fade_step = 1.0 / (sess.output_rate.max(8000) as f32 * 0.18);
+                    } else {
+                        *fade_gain = 1.0;
+                        *fade_step = 0.0;
+                    }
                     *session = Some(sess);
                     *resampler = Some(rs);
                     shared.playing.store(true, Ordering::Relaxed);
@@ -1024,9 +1191,21 @@ fn handle_cmd<F>(
             }
         }
         Cmd::Pause => {
-            // 暂停立即释放独占设备，让系统和其他软件马上恢复声音
+            if let Some(ref sess) = session {
+                if shared.soft_fade_enabled.load(Ordering::Relaxed) && !*fading_out_to_pause {
+                    // 300ms 柔和淡出，归零后自动释放独占设备
+                    *fading_out_to_pause = true;
+                    *fade_step = -1.0 / (sess.output_rate.max(8000) as f32 * 0.30);
+                    shared.playing.store(false, Ordering::Relaxed);
+                    return;
+                }
+            }
+            // 未开启柔和淡出时，暂停立即释放独占设备
             *session = None;
             *resampler = None;
+            *fading_out_to_pause = false;
+            *fade_gain = 1.0;
+            *fade_step = 0.0;
             shared.playing.store(false, Ordering::Relaxed);
         }
         Cmd::Seek { secs } => {
@@ -1052,15 +1231,31 @@ fn handle_cmd<F>(
             *resampler = None;
             *decoder = None;
             *current_path = None;
+            *next_path = None;
+            *preloaded_next = None;
+            *preload_attempted = false;
             *played_frames = 0;
             *base_secs = 0.0;
             *eof_drain_buffers = 0;
+            *fade_gain = 1.0;
+            *fade_step = 0.0;
+            *fading_out_to_pause = false;
             shared.playing.store(false, Ordering::Relaxed);
             shared.active.store(false, Ordering::Relaxed);
             shared.set_pos(0.0);
             shared.set_duration(0.0);
         }
     }
+}
+
+pub fn set_options(gapless: bool, soft_fade: bool) {
+    let shared = &engine().shared;
+    shared.gapless_enabled.store(gapless, Ordering::Relaxed);
+    shared.soft_fade_enabled.store(soft_fade, Ordering::Relaxed);
+}
+
+pub fn preload_next(path: Option<String>) {
+    let _ = engine().tx.send(Cmd::PreloadNext { path });
 }
 
 pub fn load(path: String, start_secs: f64, autoplay: bool) -> Result<ExclusiveLoadInfo, String> {

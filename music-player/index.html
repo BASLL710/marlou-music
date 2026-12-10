@@ -10,7 +10,7 @@
   <!-- 提前建好到歌词服务的连接：首次查询省掉 DNS + TLS 握手 -->
   <link rel="preconnect" href="https://lrclib.net" crossorigin>
   <link rel="dns-prefetch" href="https://lrclib.net">
-  <link rel="stylesheet" href="css/style.css?v=52">
+  <link rel="stylesheet" href="css/style.css?v=56">
   <script>
     // 首帧之前套用保存的主题，避免先闪一下默认色
     try {
@@ -104,6 +104,23 @@
             </div>
             <div class="online-lyrics-note">WASAPI 独占输出，绕过系统混音；暂停时自动释放设备</div>
           </div>
+
+          <div class="pref-section desktop-only">
+            <div class="pref-label">0ms 无缝连播</div>
+            <div class="pref-toggle" role="group" aria-label="0ms 无缝连播">
+              <button class="toggle-btn active" data-gapless="off">关闭</button>
+              <button class="toggle-btn" data-gapless="on">开启</button>
+            </div>
+            <div class="online-lyrics-note">耳机独占模式下提前预热下一首，切歌不断流</div>
+          </div>
+
+          <div class="pref-section">
+            <div class="pref-label">暂停柔和淡出</div>
+            <div class="pref-toggle" role="group" aria-label="暂停柔和淡出">
+              <button class="toggle-btn active" data-soft-fade="off">关闭</button>
+              <button class="toggle-btn" data-soft-fade="on">开启</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -184,7 +201,10 @@
 
     <div class="np-top">
       <button class="np-close" id="npClose" data-icon="chevronDown" title="收起"></button>
-      <button class="np-close" id="npQueueTopBtn" data-icon="queue" title="播放队列"></button>
+      <div class="np-top-right">
+        <button class="np-close np-trans-btn" id="npTransBtn" type="button" title="切换双语翻译" aria-pressed="true" hidden>译</button>
+        <button class="np-close" id="npQueueTopBtn" data-icon="queue" title="播放队列"></button>
+      </div>
     </div>
 
     <div class="np-queue-pop" id="npQueuePop" aria-hidden="true">
@@ -264,6 +284,6 @@
   <script src="js/demo.js?v=3"></script>
   <script src="js/sketch-core.js?v=16"></script>
   <script src="js/sketch.js?v=16"></script>
-  <script src="js/app.js?v=86"></script>
+  <script src="js/app.js?v=91"></script>
 </body>
 </html>

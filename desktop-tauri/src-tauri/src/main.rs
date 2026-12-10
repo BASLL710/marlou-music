@@ -5,6 +5,7 @@ mod bass;
 mod exclusive;
 mod scan;
 mod server;
+mod translate;
 
 use tauri::{Emitter, Manager, State, WebviewWindow};
 
@@ -35,6 +36,13 @@ async fn read_track_lyrics(path: String) -> String {
     tauri::async_runtime::spawn_blocking(move || scan::read_lyrics_for_file(&path))
         .await
         .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn translate_lyrics(lines: Vec<String>) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || translate::translate_lines_to_zh(&lines))
+        .await
+        .map_err(|_| "翻译任务异常".to_string())?
 }
 
 #[tauri::command]
@@ -126,6 +134,16 @@ fn exclusive_state() -> exclusive::ExclusiveStateSnapshot {
 }
 
 #[tauri::command]
+fn exclusive_set_options(gapless: bool, soft_fade: bool) {
+    exclusive::set_options(gapless, soft_fade);
+}
+
+#[tauri::command]
+fn exclusive_preload_next(path: Option<String>) {
+    exclusive::preload_next(path);
+}
+
+#[tauri::command]
 fn window_close(win: WebviewWindow) {
     exclusive::stop();
     let _ = win.close();
@@ -142,6 +160,7 @@ fn main() {
             set_library_root,
             scan_library,
             read_track_lyrics,
+            translate_lyrics,
             exclusive_load,
             exclusive_play,
             exclusive_pause,
@@ -149,6 +168,8 @@ fn main() {
             exclusive_set_volume,
             exclusive_stop,
             exclusive_state,
+            exclusive_set_options,
+            exclusive_preload_next,
             window_min,
             window_toggle_max,
             window_is_maximized,

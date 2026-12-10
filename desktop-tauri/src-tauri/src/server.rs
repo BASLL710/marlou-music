@@ -1,10 +1,10 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 
 use image::imageops::FilterType;
@@ -266,9 +266,75 @@ fn thumb_cache_path(source: &Path, width: u32) -> Option<PathBuf> {
     Some(dir.join(format!("{:016x}_{width}.jpg", hasher.finish())))
 }
 
-/* 生成或读取封面缩略图：避免把 3~10MB 超高分辨率原图直接塞给 200px 卡片导致 WebView2 显存爆表卡死 */
+const MAX_CONCURRENT_RESIZES: usize = 4;
+
+struct ResizeLimiter {
+    state: Mutex<(usize, HashSet<String>)>,
+    cvar: Condvar,
+}
+
+impl ResizeLimiter {
+    fn global() -> &'static Self {
+        static LIMITER: OnceLock<ResizeLimiter> = OnceLock::new();
+        LIMITER.get_or_init(|| ResizeLimiter {
+            state: Mutex::new((0, HashSet::new())),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn acquire(&self, key: &str) -> Option<ResizeGuard> {
+        let mut guard = self.state.lock().ok()?;
+        while guard.0 >= MAX_CONCURRENT_RESIZES || guard.1.contains(key) {
+            guard = self.cvar.wait(guard).ok()?;
+        }
+        guard.0 += 1;
+        guard.1.insert(key.to_string());
+        Some(ResizeGuard { key: key.to_string() })
+    }
+}
+
+struct ResizeGuard {
+    key: String,
+}
+
+impl Drop for ResizeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = ResizeLimiter::global().state.lock() {
+            guard.0 = guard.0.saturating_sub(1);
+            guard.1.remove(&self.key);
+            ResizeLimiter::global().cvar.notify_all();
+        }
+    }
+}
+
+/* 生成或读取封面缩略图：并发限流（最多 4 路同时缩放）+ 同图去重，避免新曲库首次滚动 CPU 瞬间拉满 */
 fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Result<()> {
     let cache_path = thumb_cache_path(source, width);
+    if let Some(ref cp) = cache_path {
+        if let Ok(cached) = fs::read(cp) {
+            let len = cached.len();
+            let mut headers = vec![
+                Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap(),
+                Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
+            ];
+            append_cors_headers(&request, &mut headers);
+            return request.respond(Response::new(
+                StatusCode(200),
+                headers,
+                io::Cursor::new(cached),
+                Some(len),
+                None,
+            ));
+        }
+    }
+
+    let limit_key = cache_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("{}:{width}", source.to_string_lossy()));
+    let _permit = ResizeLimiter::global().acquire(&limit_key);
+
+    // 等锁期间可能已被并发请求生成好，再查一次缓存直接返回
     if let Some(ref cp) = cache_path {
         if let Ok(cached) = fs::read(cp) {
             let len = cached.len();

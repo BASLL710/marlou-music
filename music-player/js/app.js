@@ -36,12 +36,16 @@ async function setupTauriShell() {
   let scanProgressCallback = null;
   let exclusiveEndedCallback = null;
   let exclusiveErrorCallback = null;
+  let exclusiveAdvancedCallback = null;
   if (tauri.event && typeof tauri.event.listen === 'function') {
     tauri.event.listen('scan-progress', (event) => {
       if (scanProgressCallback) scanProgressCallback(event.payload || {});
     });
     tauri.event.listen('exclusive-ended', () => {
       if (exclusiveEndedCallback) exclusiveEndedCallback();
+    });
+    tauri.event.listen('exclusive-advanced', (event) => {
+      if (exclusiveAdvancedCallback) exclusiveAdvancedCallback(event.payload || {});
     });
     tauri.event.listen('exclusive-error', (event) => {
       if (exclusiveErrorCallback) exclusiveErrorCallback((event.payload && event.payload.message) || '独占音频设备异常');
@@ -75,6 +79,7 @@ async function setupTauriShell() {
       if (!path) return '';
       try { return await invoke('read_track_lyrics', { path }); } catch (_) { return ''; }
     },
+    translateLyrics: (lines) => invoke('translate_lyrics', { lines }),
     exclusive: {
       load: (path, startSecs = 0, autoplay = false) =>
         invoke('exclusive_load', { path, startSecs, autoplay }),
@@ -82,9 +87,12 @@ async function setupTauriShell() {
       pause: () => invoke('exclusive_pause'),
       seek: (secs) => invoke('exclusive_seek', { secs }),
       setVolume: (volume, muted) => invoke('exclusive_set_volume', { volume, muted }),
+      setOptions: (gapless, softFade) => invoke('exclusive_set_options', { gapless, softFade }),
+      preloadNext: (path) => invoke('exclusive_preload_next', { path: path || null }),
       stop: () => invoke('exclusive_stop'),
       state: () => invoke('exclusive_state'),
       onEnded: (cb) => { exclusiveEndedCallback = cb; },
+      onAdvanced: (cb) => { exclusiveAdvancedCallback = cb; },
       onError: (cb) => { exclusiveErrorCallback = cb; }
     },
     onScanProgress: (callback) => { scanProgressCallback = callback; },
@@ -431,6 +439,7 @@ const refs = {
   pipOpenArtist: $('#pipOpenArtist'),
 
   npClose: $('#npClose'),
+  npTransBtn: $('#npTransBtn'),
   npQueueTopBtn: $('#npQueueTopBtn'),
   npQueuePop: $('#npQueuePop'),
   npQueuePopList: $('#npQueuePopList'),
@@ -483,6 +492,9 @@ const state = {
   volume: 0.8,
   muted: false,
   audioMode: 'shared',
+  gapless: false,
+  softFade: false,
+  showTranslation: true,
   exclusiveActive: false,
   exclusivePos: 0,
   exclusiveDuration: 0,
@@ -974,11 +986,13 @@ function applyNpPalette(palette) {
 
   if (!palette) {
     el.style.removeProperty('--np-base');
+    el.style.removeProperty('--np-glow');
     setNpTint(null);
     return;
   }
 
   el.style.setProperty('--np-base', palette.base);
+  el.style.setProperty('--np-glow', palette.glow);
   setNpTint(palette);
 }
 
@@ -1362,6 +1376,50 @@ function isPlaybackPaused() {
   return state.exclusiveActive ? !state.playing : audio.paused;
 }
 
+let audioFadeRaf = 0;
+
+function cancelAudioFade() {
+  if (audioFadeRaf) {
+    cancelAnimationFrame(audioFadeRaf);
+    audioFadeRaf = 0;
+  }
+}
+
+function fadeAudioVolume(from, to, durationMs, onDone) {
+  cancelAudioFade();
+  const start = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - start) / durationMs);
+    audio.volume = Math.max(0, Math.min(1, from + (to - from) * t));
+    if (t < 1) {
+      audioFadeRaf = requestAnimationFrame(step);
+    } else {
+      audioFadeRaf = 0;
+      if (onDone) onDone();
+    }
+  };
+  audioFadeRaf = requestAnimationFrame(step);
+}
+
+function syncExclusiveOptions() {
+  const api = exclusiveApi();
+  if (api && typeof api.setOptions === 'function') {
+    api.setOptions(!!state.gapless, !!state.softFade).catch(() => {});
+  }
+}
+
+function syncExclusivePreload() {
+  const api = exclusiveApi();
+  if (!api || typeof api.preloadNext !== 'function') return;
+  if (!state.exclusiveActive || !state.gapless) {
+    api.preloadNext(null).catch(() => {});
+    return;
+  }
+  const idx = currentQueueIndex();
+  const nextTrack = (idx >= 0 && idx < state.queue.length - 1) ? state.queue[idx + 1] : null;
+  api.preloadNext(nextTrack && nextTrack.nativePath ? nextTrack.nativePath : null).catch(() => {});
+}
+
 function pauseAudio() {
   if (state.exclusiveActive) {
     const api = exclusiveApi();
@@ -1373,6 +1431,15 @@ function pauseAudio() {
     saveResume(true);
     return;
   }
+  if (state.softFade && !audio.paused && !state.muted && audio.volume > 0.01) {
+    const targetVol = state.volume;
+    fadeAudioVolume(audio.volume, 0, 300, () => {
+      audio.pause();
+      audio.volume = targetVol;
+    });
+    return;
+  }
+  cancelAudioFade();
   audio.pause();
 }
 
@@ -1525,6 +1592,7 @@ async function loadCurrent(track, { startSecs = 0, autoplay = false } = {}) {
       updateNowPlaying(track);
       updatePlayState();
       updateProgress(true);
+      syncExclusivePreload();
       if (state.playing) startProgressLoop();
       else stopProgressLoop();
       return true;
@@ -1600,7 +1668,21 @@ function playAudio() {
       });
     return;
   }
+  cancelAudioFade();
+  if (state.softFade && !state.muted && state.volume > 0.01) {
+    audio.volume = 0;
+  } else {
+    audio.volume = state.volume;
+  }
   const promise = audio.play();
+  if (promise && typeof promise.then === 'function' && state.softFade && !state.muted && state.volume > 0.01) {
+    promise.then(() => fadeAudioVolume(0, state.volume, 180)).catch(() => {
+      audio.volume = state.volume;
+      state.playing = false;
+      updatePlayState();
+    });
+    return;
+  }
   if (promise && typeof promise.catch === 'function') {
     promise.catch(() => {
       state.playing = false;
@@ -1777,21 +1859,59 @@ function setText(el, text) {
 }
 
 let seeking = false;
+let pendingSeekTime = null;
+let seekMuted = false;
+let seekCooldownUntil = 0;
+let exclusivePollSeq = 0;
 let progressFrame = 0;
 let lastProgressPaint = 0;
 let lastProgressValue = '';
 let exclusivePolling = false;
 
+function setTempSeekMute(on) {
+  seekMuted = !!on;
+  const effectiveMuted = state.muted || seekMuted;
+  audio.muted = effectiveMuted;
+  const ex = exclusiveApi();
+  if (ex) ex.setVolume(state.volume, effectiveMuted).catch(() => {});
+}
+
+function finishSeek(commit = true) {
+  if (!seeking) return;
+  seeking = false;
+  hideSeekTip(refs.seek);
+  hideSeekTip(refs.npSeek);
+  const target = pendingSeekTime;
+  pendingSeekTime = null;
+  if (commit && target != null) {
+    seekCooldownUntil = performance.now() + 260;
+    exclusivePollSeq++;
+    seekPlaybackTo(target);
+  }
+  setTempSeekMute(false);
+}
+
 function pollExclusiveState() {
-  if (!state.exclusiveActive || !state.playing || exclusivePolling) return;
+  if (!state.exclusiveActive || !state.playing || exclusivePolling || seeking) return;
   const api = exclusiveApi();
   if (!api) return;
   exclusivePolling = true;
+  const seq = exclusivePollSeq;
   api.state()
     .then((snap) => {
-      if (!snap || !state.exclusiveActive) return;
-      if (Number.isFinite(snap.currentTime)) state.exclusivePos = snap.currentTime;
+      if (!snap || !state.exclusiveActive || seq !== exclusivePollSeq || seeking) return;
       if (Number.isFinite(snap.duration) && snap.duration > 0) state.exclusiveDuration = snap.duration;
+      if (Number.isFinite(snap.currentTime)) {
+        if (performance.now() < seekCooldownUntil) {
+          // 刚松手跳转后，忽略后端尚未同步的旧进度，避免进度条往回抽搐
+          if (Math.abs(snap.currentTime - state.exclusivePos) < 0.8) {
+            seekCooldownUntil = 0;
+            state.exclusivePos = snap.currentTime;
+          }
+        } else {
+          state.exclusivePos = snap.currentTime;
+        }
+      }
       updateProgress();
     })
     .catch(() => {})
@@ -1803,8 +1923,9 @@ function updateProgress(force = false) {
   const current = playbackTime();
   const ratio = duration ? current / duration : 0;
   const npVisible = !!(refs.nowplaying && refs.nowplaying.classList.contains('show'));
+  const holdSeekUI = seeking || (!force && performance.now() < seekCooldownUntil);
 
-  if (!seeking) {
+  if (!holdSeekUI) {
     const value = String(Math.round(ratio * 1000));
     if (force || value !== lastProgressValue) {
       lastProgressValue = value;
@@ -1820,10 +1941,10 @@ function updateProgress(force = false) {
 
   const cur = fmt(current);
   const total = duration ? fmt(duration) : '0:00';
-  setText(refs.curTime, cur);
+  if (!holdSeekUI) setText(refs.curTime, cur);
   setText(refs.totalTime, total);
   if (npVisible) {
-    setText(refs.npCurTime, cur);
+    if (!holdSeekUI) setText(refs.npCurTime, cur);
     setText(refs.npTotalTime, total);
     syncLyrics();
   }
@@ -1842,6 +1963,7 @@ function progressTick(now) {
 }
 
 function startProgressLoop() {
+  if (document.hidden) return;
   lastProgressPaint = 0;
   if (!progressFrame) progressFrame = requestAnimationFrame(progressTick);
 }
@@ -1886,19 +2008,29 @@ function onSeek(event) {
 
   const ratio = Number(event.target.value) / 1000;
   const target = ratio * duration;
-  seekPlaybackTo(target);
+  const val = String(Math.round(ratio * 1000));
+  lastProgressValue = val;
+  if (refs.seek.value !== val) refs.seek.value = val;
+  if (refs.npSeek.value !== val) refs.npSeek.value = val;
   setRangeFill(refs.seek, ratio * 100);
   setRangeFill(refs.npSeek, ratio * 100);
   refs.curTime.textContent = fmt(target);
   refs.npCurTime.textContent = refs.curTime.textContent;
   showSeekTip(event.target, ratio);
+
+  if (seeking) {
+    // 拖动过程中只预览时间不立即跳转音频，松手后再真正 seek，避免拖动时出现杂音
+    pendingSeekTime = target;
+  } else {
+    seekPlaybackTo(target);
+  }
 }
 
 function applyVolume() {
   audio.volume = state.volume;
-  audio.muted = state.muted;
+  audio.muted = state.muted || seekMuted;
   const ex = exclusiveApi();
-  if (ex) ex.setVolume(state.volume, state.muted).catch(() => {});
+  if (ex) ex.setVolume(state.volume, state.muted || seekMuted).catch(() => {});
   const percent = Math.round(state.volume * 100);
   const volumeIcon = state.muted || state.volume === 0 ? 'mute' : 'volume';
 
@@ -2182,6 +2314,7 @@ function applyQueueOrder(ids) {
   state.queue = nextQueue;
   renderNpQueuePop();
   renderQueue();
+  syncExclusivePreload();
 }
 
 async function deleteQueueTrack(trackId) {
@@ -2198,6 +2331,7 @@ async function deleteQueueTrack(trackId) {
 
   renderNpQueuePop();
   renderQueue();
+  syncExclusivePreload();
 
   if (wasCurrent) {
     // 删掉的是正在播放的：接着放列表里同一位置的那首
@@ -2264,9 +2398,11 @@ function growCoverInto(el, targetRect, duration = 420) {
   }, duration + 40);
 }
 
-/* 全屏页：鼠标闲置 8 秒收起顶栏和底部控制，动一下就回来 */
+/* 全屏页：鼠标闲置 8 秒收起顶栏和底部控制，真正移动鼠标才回来 */
 const NP_CHROME_IDLE = 8000;
 let npChromeTimer = null;
+let npLastPointerX = null;
+let npLastPointerY = null;
 
 function armNpChromeTimer() {
   clearTimeout(npChromeTimer);
@@ -2288,10 +2424,26 @@ function showNpChrome() {
   armNpChromeTimer();
 }
 
+function onNpPointerMove(event) {
+  if (!refs.nowplaying.classList.contains('show')) return;
+  const x = event.clientX;
+  const y = event.clientY;
+  // 过滤 WebView2 在光标隐藏/悬停封面/重绘时派发的同坐标合成 pointermove，避免打断 8 秒自动收起
+  if (npLastPointerX !== null && npLastPointerY !== null) {
+    if (Math.hypot(x - npLastPointerX, y - npLastPointerY) < 3) return;
+  }
+  npLastPointerX = x;
+  npLastPointerY = y;
+  showNpChrome();
+}
+
 function stopNpChrome() {
   clearTimeout(npChromeTimer);
   npChromeTimer = null;
+  npLastPointerX = null;
+  npLastPointerY = null;
   refs.nowplaying.classList.remove('chrome-hidden');
+  refs.nowplaying.classList.remove('cover-focus');
 }
 
 async function openNowPlayingInner(track, originEl = null) {
@@ -3513,9 +3665,21 @@ function parseLRC(text) {
 
   if (timed.length) {
     timed.sort((a, b) => a.time - b.time);
-    return { lines: timed, synced: true };
+    // 合并同一时间戳（<= 0.08s）的相邻行作为双语翻译（原文 + 译文）
+    const merged = [];
+    let hasTranslation = false;
+    for (const item of timed) {
+      const prev = merged[merged.length - 1];
+      if (prev && Math.abs(item.time - prev.time) <= 0.08 && !prev.sub && item.text !== prev.text) {
+        prev.sub = item.text;
+        hasTranslation = true;
+      } else {
+        merged.push({ time: item.time, text: item.text, sub: '' });
+      }
+    }
+    return { lines: merged, synced: true, hasTranslation };
   }
-  return { lines: plain, synced: false };
+  return { lines: plain.map((p) => ({ ...p, sub: '' })), synced: false, hasTranslation: false };
 }
 
 function onlineLyricsKey(track) {
@@ -3723,18 +3887,183 @@ function resetLyricsManual() {
   if (refs.npLyricsInner) refs.npLyricsInner.classList.remove('manual');
 }
 
+let translatingLyricsToken = 0;
+
+function needsEnglishTranslation(lyrics) {
+  if (!lyrics || !lyrics.lines || !lyrics.lines.length || lyrics.hasTranslation) return false;
+  let latin = 0;
+  let cjk = 0;
+  for (const line of lyrics.lines) {
+    const t = String(line.text || '');
+    const l = t.match(/[A-Za-z]/g);
+    const c = t.match(/[\u4e00-\u9fff]/g);
+    if (l) latin += l.length;
+    if (c) cjk += c.length;
+  }
+  return latin >= 12 && (cjk === 0 || cjk / (latin + cjk) < 0.08);
+}
+
+function applyTranslationMapToDOM(lyrics) {
+  const els = refs.npLyricsInner.children;
+  for (let i = 0; i < lyrics.lines.length; i++) {
+    const el = els[i];
+    if (!el || !el.classList.contains('lyric-line')) continue;
+    const subText = lyrics.lines[i].sub || '';
+    let subEl = el.querySelector('.lyric-sub');
+    if (subText) {
+      if (!subEl) {
+        subEl = document.createElement('div');
+        subEl.className = 'lyric-sub';
+        el.appendChild(subEl);
+      }
+      subEl.textContent = subText;
+    } else if (subEl) {
+      subEl.remove();
+    }
+  }
+}
+
+async function fetchBrowserTranslations(lines) {
+  const out = [];
+  let batch = [];
+  let batchLen = 0;
+  const flush = async () => {
+    if (!batch.length) return;
+    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(batch.join('\n'))}&langpair=en|zh-CN`;
+    try {
+      const res = await fetch(url);
+      const data = await res.json();
+      const text = (data && data.responseData && data.responseData.translatedText) || '';
+      const parts = text.trim().split(/\r?\n/).map((s) => s.trim());
+      if (parts.length === batch.length) out.push(...parts);
+      else out.push(...batch.map(() => ''));
+    } catch (_) {
+      out.push(...batch.map(() => ''));
+    }
+    batch = [];
+    batchLen = 0;
+  };
+  for (const line of lines) {
+    if (batch.length && (batchLen + line.length + 1 > 400 || batch.length >= 12)) await flush();
+    batch.push(line);
+    batchLen += line.length + 1;
+  }
+  await flush();
+  return out;
+}
+
+async function translateLyricsOnline(track, token, { manual = false } = {}) {
+  if (!track || token !== state.lyricToken) return;
+  const lyrics = state.lyrics;
+  if (!needsEnglishTranslation(lyrics)) return;
+
+  const cacheKey = `lyricsTrans:${onlineLyricsKey(track)}`;
+  const applyMap = (map) => {
+    let applied = 0;
+    for (const line of lyrics.lines) {
+      const zh = map[line.text];
+      if (zh && zh !== line.text) {
+        line.sub = zh;
+        applied++;
+      }
+    }
+    if (applied > 0) {
+      lyrics.hasTranslation = true;
+      if (track._lyrics && track._lyrics.lines === lyrics.lines) {
+        track._lyrics.hasTranslation = true;
+      }
+      applyTranslationMapToDOM(lyrics);
+      syncTranslationToggleUI();
+      syncLyrics(true);
+    }
+    return applied > 0;
+  };
+
+  // 先读 IndexedDB 本地缓存，同一首歌只翻译一次
+  try {
+    const cached = await idbGet(cacheKey);
+    if (token !== state.lyricToken) return;
+    if (cached && typeof cached === 'object' && applyMap(cached)) return;
+  } catch (_) { /* ignore */ }
+
+  // 去重提取含英文的句子，减少请求体积和延迟
+  const unique = [];
+  const seen = new Set();
+  for (const line of lyrics.lines) {
+    const text = String(line.text || '').trim();
+    if (!text || seen.has(text) || !/[A-Za-z]/.test(text)) continue;
+    seen.add(text);
+    unique.push(text);
+  }
+  if (!unique.length) return;
+
+  translatingLyricsToken = token;
+  syncTranslationToggleUI();
+  try {
+    let translated;
+    if (window.desktopShell && typeof window.desktopShell.translateLyrics === 'function') {
+      translated = await window.desktopShell.translateLyrics(unique);
+    } else {
+      translated = await fetchBrowserTranslations(unique);
+    }
+    if (token !== state.lyricToken) return;
+
+    const map = {};
+    for (let i = 0; i < unique.length; i++) {
+      const zh = String((translated && translated[i]) || '').trim();
+      if (zh && zh !== unique[i]) map[unique[i]] = zh;
+    }
+    if (Object.keys(map).length) {
+      idbSet(cacheKey, map).catch(() => {});
+      applyMap(map);
+    } else if (manual) {
+      toast('暂时无法获取中文翻译，请稍后重试');
+    }
+  } catch (err) {
+    if (manual && token === state.lyricToken) {
+      toast(String(err || '在线翻译失败，请稍后重试'));
+    }
+  } finally {
+    if (translatingLyricsToken === token) {
+      translatingLyricsToken = 0;
+      syncTranslationToggleUI();
+    }
+  }
+}
+
+function syncTranslationToggleUI() {
+  const hasTrans = !!(state.lyrics && state.lyrics.hasTranslation);
+  const canTranslate = needsEnglishTranslation(state.lyrics);
+  const showBtn = hasTrans || canTranslate;
+  const isLoading = translatingLyricsToken !== 0 && translatingLyricsToken === state.lyricToken;
+
+  if (refs.npLyrics) {
+    refs.npLyrics.classList.toggle('hide-translation', !state.showTranslation);
+  }
+  if (refs.npTransBtn) {
+    refs.npTransBtn.hidden = !showBtn;
+    refs.npTransBtn.classList.toggle('active', hasTrans && state.showTranslation);
+    refs.npTransBtn.classList.toggle('loading', isLoading);
+    refs.npTransBtn.title = isLoading
+      ? '正在翻译歌词…'
+      : (hasTrans ? '切换双语翻译' : '在线翻译为中文');
+    refs.npTransBtn.setAttribute('aria-pressed', String(hasTrans && state.showTranslation));
+  }
+}
+
 function showLyricsMessage(text) {
   resetLyricsManual();
-  state.lyrics = { lines: [], synced: false, activeIndex: -1 };
+  state.lyrics = { lines: [], synced: false, hasTranslation: false, activeIndex: -1 };
   refs.npLyrics.classList.remove('unsynced');
   refs.npLyricsInner.className = 'np-lyrics-inner message';
   refs.npLyricsInner.style.transform = '';
   refs.npLyricsInner.innerHTML = `<div class="lyrics-empty"><div class="lyrics-empty-title">${esc(text)}</div></div>`;
+  syncTranslationToggleUI();
 }
 
 function showLyricsEmpty() {
   resetLyricsManual();
-  state.lyrics = { lines: [], synced: false, activeIndex: -1 };
+  state.lyrics = { lines: [], synced: false, hasTranslation: false, activeIndex: -1 };
   refs.npLyrics.classList.remove('unsynced');
   refs.npLyricsInner.className = 'np-lyrics-inner message';
   refs.npLyricsInner.style.transform = '';
@@ -3743,6 +4072,7 @@ function showLyricsEmpty() {
       <div class="lyrics-empty-title">暂无歌词</div>
       <div class="lyrics-empty-hint">把同名 .lrc 文件放在歌曲旁边，或写入内嵌歌词</div>
     </div>`;
+  syncTranslationToggleUI();
 }
 
 function renderLyrics() {
@@ -3752,8 +4082,12 @@ function renderLyrics() {
   refs.npLyricsInner.className = 'np-lyrics-inner';
   refs.npLyricsInner.style.transform = '';
   refs.npLyricsInner.innerHTML = lines
-    .map((line, index) => `<div class="lyric-line" data-lyric-index="${index}">${esc(line.text)}</div>`)
+    .map((line, index) => {
+      const sub = line.sub ? `<div class="lyric-sub">${esc(line.sub)}</div>` : '';
+      return `<div class="lyric-line" data-lyric-index="${index}">${esc(line.text)}${sub}</div>`;
+    })
     .join('');
+  syncTranslationToggleUI();
   replayClass(refs.npLyricsInner, 'lyrics-in');
 }
 
@@ -3843,6 +4177,9 @@ async function loadLyricsFor(track) {
     state.lyrics = { ...track._lyrics, activeIndex: -1 };
     renderLyrics();
     syncLyrics(true);
+    if (state.onlineLyrics && state.showTranslation && needsEnglishTranslation(state.lyrics)) {
+      translateLyricsOnline(track, token);
+    }
     scheduleLyricsPrefetch();
     return;
   }
@@ -3912,6 +4249,9 @@ async function loadLyricsFor(track) {
   state.lyrics = { ...parsed, activeIndex: -1 };
   renderLyrics();
   syncLyrics(true);
+  if (state.onlineLyrics && state.showTranslation && needsEnglishTranslation(state.lyrics)) {
+    translateLyricsOnline(track, token);
+  }
   scheduleLyricsPrefetch();
 }
 
@@ -4606,18 +4946,15 @@ function bindUI() {
   refs.seek.addEventListener('input', onSeek);
   refs.npSeek.addEventListener('input', onSeek);
   [refs.seek, refs.npSeek].forEach((el) => {
-    el.addEventListener('pointerdown', () => { seeking = true; });
-    el.addEventListener('change', () => {
-      seeking = false;
-      hideSeekTip(el);
+    el.addEventListener('pointerdown', () => {
+      seeking = true;
+      pendingSeekTime = null;
+      setTempSeekMute(true);
     });
-    el.addEventListener('pointercancel', () => { seeking = false; hideSeekTip(el); });
+    el.addEventListener('change', () => finishSeek(true));
+    el.addEventListener('pointercancel', () => finishSeek(false));
   });
-  window.addEventListener('pointerup', () => {
-    seeking = false;
-    hideSeekTip(refs.seek);
-    hideSeekTip(refs.npSeek);
-  });
+  window.addEventListener('pointerup', () => finishSeek(true));
 
   refs.queueBtn.addEventListener('click', toggleQueue);
   refs.queueClose.addEventListener('click', closeQueue);
@@ -4660,9 +4997,56 @@ function bindUI() {
   refs.npQueuePopList.addEventListener('click', onNpQueueClick);
   refs.npQueuePopList.addEventListener('pointerdown', onQueuePointerDown);
   refs.nowplaying.addEventListener('click', onNowPlayingClick);
-  ['pointermove', 'pointerdown', 'wheel'].forEach((type) => {
+  refs.npCover.addEventListener('click', (event) => {
+    event.stopPropagation();
+    refs.nowplaying.classList.toggle('cover-focus');
+    requestAnimationFrame(() => {
+      layoutNpVolume();
+      if (!refs.nowplaying.classList.contains('cover-focus')) syncLyrics(true);
+    });
+  });
+  if (refs.npTransBtn) {
+    try {
+      const savedTrans = localStorage.getItem('lyricsTranslation');
+      if (savedTrans === '0') state.showTranslation = false;
+    } catch (_) { /* ignore */ }
+    refs.npTransBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (!state.lyrics.hasTranslation && needsEnglishTranslation(state.lyrics)) {
+        if (!state.onlineLyrics) {
+          toast('请先在侧栏「音乐库」开启在线歌词');
+          return;
+        }
+        state.showTranslation = true;
+        try { localStorage.setItem('lyricsTranslation', '1'); } catch (_) { /* ignore */ }
+        const track = currentTrack();
+        if (track) translateLyricsOnline(track, state.lyricToken, { manual: true });
+        return;
+      }
+      state.showTranslation = !state.showTranslation;
+      try { localStorage.setItem('lyricsTranslation', state.showTranslation ? '1' : '0'); } catch (_) { /* ignore */ }
+      syncTranslationToggleUI();
+      syncLyrics(true);
+    });
+  }
+  refs.nowplaying.addEventListener('pointermove', onNpPointerMove, { passive: true });
+  ['pointerdown', 'wheel'].forEach((type) => {
     refs.nowplaying.addEventListener(type, showNpChrome, { passive: true });
   });
+
+  // 后台 / 最小化自动低功耗瘦身：暂停 UI 刷新与循环动画，音频照常在后台播放
+  const syncVisibilityPowerMode = () => {
+    const hidden = !!document.hidden;
+    document.documentElement.classList.toggle('app-idle', hidden);
+    if (hidden) {
+      stopProgressLoop();
+    } else if (state.playing) {
+      updateProgress(true);
+      if (refs.nowplaying.classList.contains('show')) syncLyrics(true);
+      startProgressLoop();
+    }
+  };
+  document.addEventListener('visibilitychange', syncVisibilityPowerMode);
   refs.npLyricsInner.addEventListener('click', onLyricClick);
   refs.npLyrics.addEventListener('wheel', onLyricsWheel, { passive: false });
   window.addEventListener('resize', () => {
@@ -4680,7 +5064,13 @@ function bindUI() {
   });
 
   audio.addEventListener('timeupdate', () => { if (!state.exclusiveActive) updateProgress(); });
-  audio.addEventListener('seeked', () => { if (!state.exclusiveActive) { updateProgress(true); syncLyrics(true); } });
+  audio.addEventListener('seeked', () => {
+    if (!state.exclusiveActive) {
+      seekCooldownUntil = 0;
+      updateProgress(true);
+      syncLyrics(true);
+    }
+  });
   audio.addEventListener('loadedmetadata', () => {
     if (state.exclusiveActive) return;
     const track = currentTrack();
@@ -4717,6 +5107,29 @@ function bindUI() {
       stopProgressLoop();
       next();
     });
+    if (typeof ex.onAdvanced === 'function') {
+      ex.onAdvanced((info) => {
+        if (!state.exclusiveActive || !info || !info.path) return;
+        const idx = currentQueueIndex();
+        const nextTrack = (idx >= 0 && idx < state.queue.length - 1) ? state.queue[idx + 1] : null;
+        if (!nextTrack || nextTrack.nativePath !== info.path) return;
+
+        state.currentId = nextTrack.id;
+        state.exclusivePos = 0;
+        state.exclusiveDuration = info.duration > 0 ? info.duration : (Number(nextTrack.duration) || 0);
+        state.exclusiveInfo = info;
+        state.playing = true;
+        if (info.duration > 0 && !nextTrack.duration) {
+          nextTrack.duration = info.duration;
+          updateDurationCell(nextTrack);
+        }
+        updateNowPlaying(nextTrack);
+        updatePlayState();
+        updateProgress(true);
+        syncExclusivePreload();
+        saveResume(true);
+      });
+    }
     ex.onError((message) => {
       if (!state.exclusiveActive) return;
       state.playing = false;
@@ -4816,6 +5229,61 @@ function initPreferences() {
           if (ok && wasPlaying) playAudio();
           toast('已切回标准输出');
         }
+      });
+    });
+  }
+
+  // 0ms 无缝连播（默认关闭，仅独占模式下生效）
+  const gaplessButtons = $$('button[data-gapless]', $('#preferencesPanel'));
+  if (gaplessButtons.length) {
+    const applyGaplessUI = (on) => {
+      state.gapless = !!on;
+      gaplessButtons.forEach((button) => {
+        const selected = (button.dataset.gapless === 'on') === state.gapless;
+        button.classList.toggle('active', selected);
+        button.setAttribute('aria-pressed', String(selected));
+      });
+      syncExclusiveOptions();
+      syncExclusivePreload();
+    };
+    let savedGapless = 'off';
+    try { savedGapless = localStorage.getItem('gapless') || 'off'; } catch (_) { }
+    applyGaplessUI(savedGapless === 'on');
+
+    gaplessButtons.forEach((button) => {
+      button.addEventListener('click', () => {
+        const on = button.dataset.gapless === 'on';
+        if (on === state.gapless) return;
+        applyGaplessUI(on);
+        try { localStorage.setItem('gapless', on ? 'on' : 'off'); } catch (_) { }
+        toast(on ? '已开启 0ms 无缝连播' : '已关闭 0ms 无缝连播');
+      });
+    });
+  }
+
+  // 暂停柔和淡出（默认关闭）
+  const softFadeButtons = $$('button[data-soft-fade]', $('#preferencesPanel'));
+  if (softFadeButtons.length) {
+    const applySoftFadeUI = (on) => {
+      state.softFade = !!on;
+      softFadeButtons.forEach((button) => {
+        const selected = (button.dataset.softFade === 'on') === state.softFade;
+        button.classList.toggle('active', selected);
+        button.setAttribute('aria-pressed', String(selected));
+      });
+      syncExclusiveOptions();
+    };
+    let savedFade = 'off';
+    try { savedFade = localStorage.getItem('softFade') || 'off'; } catch (_) { }
+    applySoftFadeUI(savedFade === 'on');
+
+    softFadeButtons.forEach((button) => {
+      button.addEventListener('click', () => {
+        const on = button.dataset.softFade === 'on';
+        if (on === state.softFade) return;
+        applySoftFadeUI(on);
+        try { localStorage.setItem('softFade', on ? 'on' : 'off'); } catch (_) { }
+        toast(on ? '已开启暂停柔和淡出' : '已关闭暂停柔和淡出');
       });
     });
   }
