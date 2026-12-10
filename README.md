@@ -31,12 +31,12 @@ python -m http.server 4783 --bind 127.0.0.1
 
 ## 构建桌面版
 
-前置：Rust 工具链、VS 生成工具（C++）、`npm i -g @tauri-apps/cli`。
+前置：Rustup（仓库固定 Rust 1.95.0）、VS 生成工具（C++）、Node.js 22。
 
 ```powershell
 cd desktop-tauri/src-tauri
-tauri dev
-tauri build
+npx --yes @tauri-apps/cli@2.13.0 dev --host 127.0.0.1
+npx --yes @tauri-apps/cli@2.13.0 build --bundles nsis -- --locked
 ```
 
 安装包输出到 `desktop-tauri/src-tauri/target/release/bundle/nsis/`。BASS 的 x64 DLL 和官方压缩包已经放在 `desktop-tauri/bass/`，打包时会作为资源带进安装包。
@@ -45,4 +45,4 @@ tauri build
 
 - 在线歌词走 lrclib.net；在线歌手头像走网易云音乐，只发送歌手名。两者都可以在侧栏「音乐库」里关闭。
 - BASS 个人使用免费，商业分发需要向 un4seen 购买授权。仓库里的 BASS 文件来自官方 2.4 包。
-- 仓库不包含任何音乐文件。
+- 仓库包含合成的演示音频，不包含用户音乐文件。第三方组件与联网说明见 [桌面版第三方说明](desktop-tauri/THIRD_PARTY.md)。

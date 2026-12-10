@@ -1,32 +1,39 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use id3::TagLike;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::read_from_path;
 use lofty::tag::{Accessor, ItemKey};
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::bass;
+use crate::{bass, server};
 
 static COVERS_DIR: OnceLock<PathBuf> = OnceLock::new();
+static INDEX_PATH: OnceLock<PathBuf> = OnceLock::new();
+static LIVE_INDEX: Mutex<Option<Arc<MetadataIndex>>> = Mutex::new(None);
 
 pub fn set_covers_dir(dir: PathBuf) {
     let _ = COVERS_DIR.set(dir);
 }
 
+pub fn set_index_path(path: PathBuf) {
+    let _ = INDEX_PATH.set(path);
+}
+
 const AUDIO_EXTS: [&str; 11] = [
     "mp3", "flac", "wav", "m4a", "aac", "ogg", "oga", "opus", "ape", "dsf", "dff",
 ];
+const UNSUPPORTED_AUDIO_EXTS: [&str; 6] = ["wma", "aiff", "aif", "wv", "tta", "mka"];
 const IMAGE_EXTS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "bmp"];
 const COVER_BASE_NAMES: [&str; 6] = ["cover", "folder", "front", "album", "albumart", "artwork"];
 const SKIP_DIRS: [&str; 6] = [
@@ -39,27 +46,48 @@ const SKIP_DIRS: [&str; 6] = [
 ];
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SIDECAR_BYTES: usize = 2 * 1024 * 1024;
 
 /* 原子写入：多线程扫描同专辑封面时先写临时文件再 rename，避免竞争写坏图片 */
-pub fn write_file_atomic(target: &Path, data: &[u8]) -> std::io::Result<()> {
-    if target.exists() {
+fn atomic_write<F>(target: &Path, replace: bool, write: F) -> io::Result<()>
+where
+    F: FnOnce(&mut fs::File) -> io::Result<()>,
+{
+    if !replace && target.is_file() {
         return Ok(());
     }
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmp");
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp = target.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
-    fs::write(&tmp, data)?;
-    match fs::rename(&tmp, target) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let _ = fs::remove_file(&tmp);
-            if target.exists() { Ok(()) } else { Err(err) }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let wrote = write(&mut file).and_then(|_| if replace { file.sync_all() } else { Ok(()) });
+    drop(file); // Windows cannot rename this temp file while its handle is open.
+    let result = wrote.and_then(|_| fs::rename(&tmp, target));
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp);
+        if replace || !target.is_file() {
+            return Err(err);
         }
     }
+    Ok(())
+}
+
+pub fn write_file_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write(target, false, |file| file.write_all(data))
+}
+
+pub fn replace_file_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(
+        target
+            .parent()
+            .ok_or_else(|| io::Error::other("没有设置文件夹"))?,
+    )?;
+    atomic_write(target, true, |file| file.write_all(data))
 }
 
 fn should_skip_dir(entry: &walkdir::DirEntry, root: &Path) -> bool {
@@ -96,12 +124,66 @@ pub struct Track {
     pub channels: u32,
     pub cover_key: Option<String>,
     pub cover_path: Option<String>,
+    pub cover_revision: Option<String>,
     pub lyrics: String,
     pub embedded_lyrics: String,
     pub needs_convert: bool,
 }
 
-#[derive(Default, Clone)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanResult {
+    pub tracks: Vec<Track>,
+    pub report: ScanReport,
+    #[serde(skip)]
+    updated_index: Option<MetadataIndex>,
+}
+
+impl ScanResult {
+    pub fn save_index(&mut self) {
+        let Some(index) = self.updated_index.take() else {
+            return;
+        };
+        if let Some(path) = INDEX_PATH.get() {
+            let _ = atomic_write(path, true, |file| {
+                let mut writer = BufWriter::new(file);
+                serde_json::to_writer(&mut writer, &index)?;
+                writer.flush()
+            });
+        }
+        if let Ok(mut live) = LIVE_INDEX.lock() {
+            *live = Some(Arc::new(index));
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanReport {
+    pub total_files: usize,
+    pub supported: usize,
+    pub unsupported: usize,
+    pub failed: usize,
+    pub metadata_fallbacks: usize,
+    pub cached_files: usize,
+    pub by_ext: Vec<(String, usize)>,
+    pub samples: Vec<ScanSample>,
+    pub skipped_dirs: Vec<SkippedDir>,
+}
+
+#[derive(Serialize)]
+pub struct ScanSample {
+    path: String,
+    ext: String,
+}
+
+#[derive(Serialize)]
+pub struct SkippedDir {
+    path: String,
+    reason: &'static str,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct FileMeta {
     title: String,
     artist: String,
@@ -116,7 +198,79 @@ struct FileMeta {
     bits_per_sample: u32,
     channels: u32,
     cover_key: Option<String>,
-    embedded_lyrics: String,
+    metadata_fallback: bool,
+    needs_cover_retry: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileStamp {
+    bytes: u64,
+    modified_nanos: u128,
+    created_nanos: Option<u128>,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
+        Some(Self {
+            bytes: meta.len(),
+            modified_nanos: meta
+                .modified()
+                .ok()?
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_nanos(),
+            created_nanos: meta
+                .created()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|age| age.as_nanos()),
+        })
+    }
+
+    fn revision(self) -> String {
+        format!(
+            "{:x}-{:x}-{:x}",
+            self.bytes,
+            self.modified_nanos,
+            self.created_nanos.unwrap_or(0)
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedMeta {
+    stamp: FileStamp,
+    meta: FileMeta,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MetadataIndex {
+    root: PathBuf,
+    files: HashMap<String, CachedMeta>,
+}
+
+fn read_index(path: &Path, root: &Path) -> Option<MetadataIndex> {
+    let file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MAX_INDEX_BYTES {
+        return None;
+    }
+    let index: MetadataIndex =
+        serde_json::from_reader(BufReader::new(file).take(MAX_INDEX_BYTES)).ok()?;
+    (index.root == root).then_some(index)
+}
+
+fn previous_index(root: &Path) -> Option<Arc<MetadataIndex>> {
+    if let Some(index) = LIVE_INDEX
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|value| value.root == root)
+    {
+        return Some(Arc::clone(index));
+    }
+    let disk = Arc::new(read_index(INDEX_PATH.get()?, root)?);
+    *LIVE_INDEX.lock().ok()? = Some(Arc::clone(&disk));
+    Some(disk)
 }
 
 fn ext_lower(path: &Path) -> String {
@@ -126,8 +280,32 @@ fn ext_lower(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-fn is_audio(path: &Path) -> bool {
+pub fn is_audio(path: &Path) -> bool {
     AUDIO_EXTS.contains(&ext_lower(path).as_str())
+}
+
+pub fn is_image(path: &Path) -> bool {
+    IMAGE_EXTS.contains(&ext_lower(path).as_str())
+}
+
+pub fn is_cover_key(key: &str) -> bool {
+    let Some((hash, ext)) = key.split_once('.') else {
+        return false;
+    };
+    hash.len() == 16
+        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && IMAGE_EXTS.contains(&ext)
+}
+
+pub fn embedded_cover_cache(root: &Path, create: bool) -> Option<PathBuf> {
+    let covers = COVERS_DIR.get()?;
+    let mut hasher = DefaultHasher::new();
+    root.hash(&mut hasher);
+    let dir = covers.join(format!("library-{:016x}", hasher.finish()));
+    if create {
+        fs::create_dir_all(&dir).ok()?;
+    }
+    (fs::canonicalize(&dir).ok()? == dir).then_some(dir)
 }
 
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -139,12 +317,24 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     while li < left.len() && ri < right.len() {
         if left[li].is_ascii_digit() && right[ri].is_ascii_digit() {
             let mut l_end = li;
-            while l_end < left.len() && left[l_end].is_ascii_digit() { l_end += 1; }
+            while l_end < left.len() && left[l_end].is_ascii_digit() {
+                l_end += 1;
+            }
             let mut r_end = ri;
-            while r_end < right.len() && right[r_end].is_ascii_digit() { r_end += 1; }
+            while r_end < right.len() && right[r_end].is_ascii_digit() {
+                r_end += 1;
+            }
 
-            let l_num: u64 = left[li..l_end].iter().collect::<String>().parse().unwrap_or(0);
-            let r_num: u64 = right[ri..r_end].iter().collect::<String>().parse().unwrap_or(0);
+            let l_num: u64 = left[li..l_end]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0);
+            let r_num: u64 = right[ri..r_end]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0);
             if l_num != r_num {
                 return l_num.cmp(&r_num);
             }
@@ -162,39 +352,15 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     left.len().cmp(&right.len())
 }
 
-fn find_folder_cover(dir: &Path, cache: &mut HashMap<PathBuf, Option<PathBuf>>) -> Option<PathBuf> {
-    if let Some(cached) = cache.get(dir) {
-        return cached.clone();
-    }
-
-    let mut images: Vec<PathBuf> = Vec::new();
-    let mut preferred: Option<PathBuf> = None;
-
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let ext = ext_lower(&path);
-            if !IMAGE_EXTS.contains(&ext.as_str()) {
-                continue;
-            }
-            let base = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if COVER_BASE_NAMES.contains(&base.as_str()) && preferred.is_none() {
-                preferred = Some(path.clone());
-            }
-            images.push(path);
-        }
-    }
-
-    let found = preferred.or_else(|| images.into_iter().next());
-    cache.insert(dir.to_path_buf(), found.clone());
-    found
+fn cover_priority(path: &Path) -> usize {
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    COVER_BASE_NAMES
+        .iter()
+        .position(|option| stem.eq_ignore_ascii_case(option))
+        .unwrap_or(COVER_BASE_NAMES.len())
 }
 
 #[cfg(windows)]
@@ -269,8 +435,8 @@ fn decode_text(bytes: &[u8]) -> String {
     #[cfg(windows)]
     {
         // 54936 = GB18030, 936 = GBK
-        if let Some(text) = decode_windows_codepage(bytes, 54936)
-            .or_else(|| decode_windows_codepage(bytes, 936))
+        if let Some(text) =
+            decode_windows_codepage(bytes, 54936).or_else(|| decode_windows_codepage(bytes, 936))
         {
             return text;
         }
@@ -291,6 +457,7 @@ struct CueTrack {
     no: u32,
     title: String,
     performer: String,
+    file: Option<String>,
 }
 
 struct Cue {
@@ -298,6 +465,7 @@ struct Cue {
     performer: String,
     date: String,
     tracks: Vec<CueTrack>,
+    has_files: bool,
 }
 
 fn parse_cue(text: &str) -> Cue {
@@ -306,7 +474,9 @@ fn parse_cue(text: &str) -> Cue {
         performer: String::new(),
         date: String::new(),
         tracks: Vec::new(),
+        has_files: false,
     };
+    let mut current_file = None;
 
     for raw in text.trim_start_matches('\u{feff}').lines() {
         let line = raw.trim();
@@ -315,9 +485,36 @@ fn parse_cue(text: &str) -> Cue {
         }
 
         let upper = line.to_ascii_uppercase();
+        if upper.starts_with("FILE ") {
+            cue.has_files = true;
+            let value = line[5..].trim();
+            let name = value
+                .strip_prefix('"')
+                .and_then(|value| value.rsplit_once('"').map(|pair| pair.0))
+                .or_else(|| {
+                    value
+                        .rsplit_once(char::is_whitespace)
+                        .map(|pair| pair.0.trim())
+                });
+            // FILE identifies an entry already in the directory listing; never open a path from a CUE.
+            current_file = name
+                .and_then(|name| name.rsplit(['/', '\\']).next())
+                .filter(|name| !name.is_empty())
+                .map(str::to_lowercase);
+            continue;
+        }
         if let Some(rest) = upper.strip_prefix("TRACK ") {
-            let no = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            cue.tracks.push(CueTrack { no, title: String::new(), performer: String::new() });
+            let no = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            cue.tracks.push(CueTrack {
+                no,
+                title: String::new(),
+                performer: String::new(),
+                file: current_file.clone(),
+            });
             continue;
         }
 
@@ -347,27 +544,105 @@ fn parse_cue(text: &str) -> Cue {
     cue
 }
 
-fn find_folder_cue<'a>(dir: &Path, cache: &'a mut HashMap<PathBuf, Option<Cue>>) -> Option<&'a Cue> {
-    if !cache.contains_key(dir) {
-        let mut found = None;
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && ext_lower(&path) == "cue" {
-                    if let Ok(bytes) = fs::read(&path) {
-                        found = Some(parse_cue(&decode_text(&bytes)));
+fn read_sidecar(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_SIDECAR_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= MAX_SIDECAR_BYTES).then_some(bytes))
+}
+
+#[derive(Clone, Copy)]
+struct CueMatch {
+    cue: usize,
+    track: Option<usize>,
+}
+
+#[derive(Default)]
+struct CueIndex {
+    cues: Vec<Cue>,
+    // A basename can have a single source track, many virtual tracks, or conflicting CUE sheets.
+    by_file: HashMap<String, Option<CueMatch>>,
+    legacy_by_no: HashMap<u32, Option<usize>>,
+}
+
+impl CueIndex {
+    fn new(cues: Vec<Cue>) -> Self {
+        let mut index = Self {
+            cues,
+            ..Self::default()
+        };
+        for (cue, item) in index.cues.iter().enumerate() {
+            if item.has_files {
+                for (track, entry) in item.tracks.iter().enumerate() {
+                    if let Some(file) = &entry.file {
+                        index
+                            .by_file
+                            .entry(file.clone())
+                            .and_modify(|matching| {
+                                *matching = matching.and_then(|found| {
+                                    (found.cue == cue).then_some(CueMatch { cue, track: None })
+                                });
+                            })
+                            .or_insert(Some(CueMatch {
+                                cue,
+                                track: Some(track),
+                            }));
                     }
-                    break;
+                }
+            } else if index.cues.len() == 1 {
+                for (track, entry) in item.tracks.iter().enumerate() {
+                    index
+                        .legacy_by_no
+                        .entry(entry.no)
+                        .and_modify(|existing| *existing = None)
+                        .or_insert(Some(track));
                 }
             }
         }
-        cache.insert(dir.to_path_buf(), found);
+        index
     }
-    cache.get(dir).and_then(|value| value.as_ref())
+
+    fn entries_for(
+        &self,
+        file: &Path,
+        position: usize,
+        folder_len: usize,
+    ) -> (Option<&Cue>, Option<&CueTrack>) {
+        if let Some(key) = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_lowercase)
+        {
+            if let Some(choice) = self.by_file.get(&key) {
+                return match choice {
+                    Some(found) => {
+                        let cue = &self.cues[found.cue];
+                        (Some(cue), found.track.and_then(|n| cue.tracks.get(n)))
+                    }
+                    None => (None, None),
+                };
+            }
+        }
+        match self.cues.as_slice() {
+            [cue] if !cue.has_files => {
+                let file_number = file
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .and_then(leading_number);
+                let numbered =
+                    file_number.and_then(|n| self.legacy_by_no.get(&n).copied().flatten());
+                let track =
+                    numbered.or_else(|| (cue.tracks.len() == folder_len).then_some(position));
+                (Some(cue), track.and_then(|n| cue.tracks.get(n)))
+            }
+            _ => (None, None),
+        }
+    }
 }
 
 /* DSF / DFF 里的 ID3v2（lofty 0.20 不支持这两种容器，自己找标签块）。
-   按偏移量流式读取，避免把几百 MB 的 DSD 文件整个读进内存。 */
+按偏移量流式读取，避免把几百 MB 的 DSD 文件整个读进内存。 */
 fn read_id3_tag<R: Read + Seek>(reader: &mut R) -> Option<id3::Tag> {
     let mut header = [0u8; 10];
     reader.read_exact(&mut header).ok()?;
@@ -427,7 +702,10 @@ fn read_dsd_id3(path: &Path) -> Option<id3::Tag> {
                 if &chunk[0..4] == b"ID3 " {
                     return read_id3_tag(&mut file);
                 }
-                let next_pos = pos.checked_add(12)?.checked_add(size)?.checked_add(size & 1)?;
+                let next_pos = pos
+                    .checked_add(12)?
+                    .checked_add(size)?
+                    .checked_add(size & 1)?;
                 if next_pos <= pos || next_pos > file_len {
                     return None;
                 }
@@ -468,7 +746,11 @@ fn leading_number(name: &str) -> Option<u32> {
             return None;
         }
     }
-    if digits.is_empty() { None } else { digits.parse().ok() }
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
 }
 
 fn hash_bytes(bytes: &[u8]) -> String {
@@ -477,11 +759,52 @@ fn hash_bytes(bytes: &[u8]) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/* 读单个文件的标签（并行执行，不碰共享状态；封面写入是幂等的） */
-fn read_meta(file: &Path) -> FileMeta {
-    let mut meta = FileMeta::default();
+fn retain_embedded_cover(meta: &mut FileMeta, data: &[u8], covers: Option<&Path>) {
+    // Unknown or oversized artwork should not prevent playing the track.
+    if data.len() > 16 * 1024 * 1024 {
+        return;
+    }
+    let ext = match image::guess_format(data) {
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::Jpeg) => "jpg",
+        Ok(image::ImageFormat::WebP) => "webp",
+        Ok(image::ImageFormat::Bmp) => "bmp",
+        _ => return,
+    };
+    let Some(dir) = covers else {
+        meta.needs_cover_retry = true;
+        return;
+    };
+    let key = format!("{}.{}", hash_bytes(data), ext);
+    let path = dir.join(&key);
+    if write_file_atomic(&path, data).is_ok() && server::resolve_file_within(dir, &path).is_ok() {
+        meta.cover_key = Some(key);
+        meta.needs_cover_retry = false;
+    } else {
+        meta.needs_cover_retry = true;
+    }
+}
 
-    if let Ok(tagged) = read_from_path(file) {
+/* 读单个文件的标签（并行执行，不碰共享状态；封面写入是幂等的） */
+fn read_meta(file: &Path, covers: Option<&Path>) -> Result<FileMeta, String> {
+    let mut meta = FileMeta::default();
+    let tagged = match read_from_path(file) {
+        Ok(tagged) => Some(tagged),
+        Err(err) => {
+            if let lofty::error::ErrorKind::Io(cause) = err.kind() {
+                if !matches!(
+                    cause.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                ) {
+                    return Err(cause.to_string());
+                }
+            }
+            meta.metadata_fallback = true;
+            None
+        }
+    };
+
+    if let Some(tagged) = tagged {
         let properties = tagged.properties();
         meta.duration = properties.duration().as_secs_f64();
         meta.sample_rate = properties.sample_rate().unwrap_or(0);
@@ -492,24 +815,17 @@ fn read_meta(file: &Path) -> FileMeta {
             meta.title = tag.title().map(|v| v.to_string()).unwrap_or_default();
             meta.artist = tag.artist().map(|v| v.to_string()).unwrap_or_default();
             meta.album = tag.album().map(|v| v.to_string()).unwrap_or_default();
-            meta.album_artist = tag.get_string(&ItemKey::AlbumArtist).unwrap_or("").to_string();
+            meta.album_artist = tag
+                .get_string(&ItemKey::AlbumArtist)
+                .unwrap_or("")
+                .to_string();
             meta.year = tag.year().map(|v| v.to_string()).unwrap_or_default();
             meta.track_no = tag.track().unwrap_or(0);
             meta.disc_no = tag.disk().unwrap_or(0);
             meta.composer = tag.get_string(&ItemKey::Composer).unwrap_or("").to_string();
 
             if let Some(picture) = tag.pictures().first() {
-                if let Some(dir) = COVERS_DIR.get() {
-                    let data = picture.data();
-                    let ext = match picture.mime_type() {
-                        Some(mime) if mime.as_str().contains("png") => "png",
-                        _ => "jpg",
-                    };
-                    let key = format!("{}.{}", hash_bytes(data), ext);
-                    let path = dir.join(&key);
-                    let _ = write_file_atomic(&path, data);
-                    meta.cover_key = Some(key);
-                }
+                retain_embedded_cover(&mut meta, picture.data(), covers);
             }
         }
     }
@@ -517,6 +833,7 @@ fn read_meta(file: &Path) -> FileMeta {
     // DSF / DFF：从容器里找 ID3v2
     if meta.title.is_empty() || meta.artist.is_empty() || meta.album.is_empty() {
         if let Some(tag) = read_dsd_id3(file) {
+            meta.metadata_fallback = false;
             if meta.title.is_empty() {
                 meta.title = tag.title().unwrap_or("").to_string();
             }
@@ -530,20 +847,17 @@ fn read_meta(file: &Path) -> FileMeta {
                 meta.album_artist = tag.album_artist().unwrap_or("").to_string();
             }
             if meta.year.is_empty() {
-                meta.year = tag.year().map(|value| value.to_string()).unwrap_or_default();
+                meta.year = tag
+                    .year()
+                    .map(|value| value.to_string())
+                    .unwrap_or_default();
             }
             if meta.track_no == 0 {
                 meta.track_no = tag.track().unwrap_or(0);
             }
             if meta.cover_key.is_none() {
                 if let Some(picture) = tag.pictures().next() {
-                    if let Some(dir) = COVERS_DIR.get() {
-                        let ext = if picture.mime_type == "image/png" { "png" } else { "jpg" };
-                        let key = format!("{}.{}", hash_bytes(&picture.data), ext);
-                        let path = dir.join(&key);
-                        let _ = write_file_atomic(&path, &picture.data);
-                        meta.cover_key = Some(key);
-                    }
+                    retain_embedded_cover(&mut meta, &picture.data, covers);
                 }
             }
         }
@@ -551,24 +865,20 @@ fn read_meta(file: &Path) -> FileMeta {
 
     // 标签里没有时长时，用 BASS 读一次（APE/DSD 常见）
     if meta.duration <= 0.0 {
-        let probed = bass::duration(&file.to_string_lossy());
+        let probed = server::decoder_path(file)
+            .map(|path| bass::duration(&path))
+            .unwrap_or(0.0);
         if probed > 0.0 {
             meta.duration = probed;
         }
     }
 
-    meta
+    Ok(meta)
 }
 
 /* 播放时按需读取单首歌曲的同名 .lrc 或内嵌歌词，避免扫描阶段把所有歌词塞进 IPC */
-pub fn read_lyrics_for_file(path: &str) -> String {
-    let file = Path::new(path);
-    if !file.is_file() {
-        return String::new();
-    }
-
-    let lrc_path = file.with_extension("lrc");
-    if let Ok(bytes) = fs::read(&lrc_path) {
+pub fn read_lyrics_for_file(file: &Path, lrc_path: Option<&Path>) -> String {
+    if let Some(bytes) = lrc_path.and_then(|path| read_sidecar(path).ok().flatten()) {
         let text = decode_text(&bytes);
         if !text.trim().is_empty() {
             return text;
@@ -587,261 +897,483 @@ pub fn read_lyrics_for_file(path: &str) -> String {
     String::new()
 }
 
-pub fn scan_with_progress<F>(root: &str, progress: F) -> Vec<Track>
+struct LibraryFile {
+    path: PathBuf,
+    relative: String,
+    stamp: Option<FileStamp>,
+}
+
+#[derive(Default)]
+struct FolderFiles {
+    song_count: usize,
+    cover: Option<PathBuf>,
+    cues: Vec<PathBuf>,
+}
+
+struct FolderIndex {
+    song_count: usize,
+    next_position: usize,
+    cover: Option<(String, Option<String>)>,
+    cue: CueIndex,
+}
+
+fn relative_text(root: &Path, file: &Path) -> String {
+    file.strip_prefix(root)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn scan_error(root: &Path, path: &Path, error: impl std::fmt::Display) -> String {
+    let label = relative_text(root, path);
+    format!(
+        "扫描曲库失败（{}）：{error}。已保留之前的曲库",
+        if label.is_empty() {
+            "曲库文件夹"
+        } else {
+            &label
+        }
+    )
+}
+
+fn library_files(
+    root: &Path,
+) -> Result<(Vec<LibraryFile>, HashMap<PathBuf, FolderFiles>, ScanReport), String> {
+    let metadata = fs::metadata(root).map_err(|error| scan_error(root, root, error))?;
+    if !metadata.is_dir() {
+        return Err(scan_error(root, root, "不是文件夹"));
+    }
+
+    let mut result = Vec::new();
+    let mut folders = HashMap::<PathBuf, FolderFiles>::new();
+    let mut report = ScanReport::default();
+    let mut unsupported_by_ext = BTreeMap::<String, usize>::new();
+    let mut entries = WalkDir::new(root)
+        .follow_root_links(false)
+        .follow_links(false)
+        .into_iter();
+    while let Some(entry) = entries.next() {
+        let entry =
+            entry.map_err(|error| scan_error(root, error.path().unwrap_or(root), &error))?;
+        let path = entry.path();
+        if entry.file_type().is_dir() {
+            if path == root {
+                continue;
+            }
+            let reason = if should_skip_dir(&entry, root) {
+                Some("系统或隐藏目录")
+            } else {
+                let resolved =
+                    fs::canonicalize(path).map_err(|error| scan_error(root, path, error))?;
+                // Windows directory junctions and other redirects are not a second library.
+                (resolved != path).then_some("链接目录")
+            };
+            if let Some(reason) = reason {
+                if report.skipped_dirs.len() < 50 {
+                    report.skipped_dirs.push(SkippedDir {
+                        path: relative_text(root, path),
+                        reason,
+                    });
+                }
+                entries.skip_current_dir();
+            }
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+
+        report.total_files += 1;
+        let ext = ext_lower(path);
+        let folder = path.parent().unwrap_or(root);
+        if AUDIO_EXTS.contains(&ext.as_str()) {
+            let (file, metadata) = server::inspect_file_within(root, path)
+                .map_err(|error| scan_error(root, path, error))?;
+            if file.to_str().is_none() {
+                report.failed += 1;
+                continue;
+            }
+            folders.entry(folder.to_path_buf()).or_default().song_count += 1;
+            result.push(LibraryFile {
+                relative: relative_text(root, &file),
+                stamp: FileStamp::from_metadata(&metadata),
+                path: file,
+            });
+        } else if UNSUPPORTED_AUDIO_EXTS.contains(&ext.as_str()) {
+            report.unsupported += 1;
+            *unsupported_by_ext.entry(ext.clone()).or_default() += 1;
+            if report.samples.len() < 100 {
+                report.samples.push(ScanSample {
+                    path: relative_text(root, path),
+                    ext,
+                });
+            }
+        } else if ext == "cue" {
+            folders
+                .entry(folder.to_path_buf())
+                .or_default()
+                .cues
+                .push(path.to_path_buf());
+        } else if IMAGE_EXTS.contains(&ext.as_str()) {
+            let cover = &mut folders.entry(folder.to_path_buf()).or_default().cover;
+            if cover.as_ref().map_or(true, |current| {
+                (cover_priority(path), path) < (cover_priority(current), current.as_path())
+            }) {
+                *cover = Some(path.to_path_buf());
+            }
+        }
+    }
+
+    report.by_ext = unsupported_by_ext.into_iter().collect();
+    report
+        .by_ext
+        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    report.samples.sort_by(|a, b| a.path.cmp(&b.path));
+    report.skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
+    result.sort_by(|a, b| natural_cmp(&a.relative, &b.relative).then_with(|| a.path.cmp(&b.path)));
+    Ok((result, folders, report))
+}
+
+fn index_folders(
+    root: &Path,
+    folders: HashMap<PathBuf, FolderFiles>,
+) -> Result<HashMap<PathBuf, FolderIndex>, String> {
+    let mut result = HashMap::new();
+    for (dir, folder) in folders {
+        if folder.song_count == 0 {
+            continue;
+        }
+        let cover = match folder.cover {
+            Some(path) => {
+                let (file, metadata) = server::inspect_file_within(root, &path)
+                    .map_err(|error| scan_error(root, &path, error))?;
+                file.to_str().filter(|_| is_image(&file)).map(|name| {
+                    (
+                        name.to_owned(),
+                        FileStamp::from_metadata(&metadata).map(FileStamp::revision),
+                    )
+                })
+            }
+            None => None,
+        };
+        let mut parsed = Vec::new();
+        for cue_path in folder.cues {
+            let file = server::resolve_file_within(root, &cue_path)
+                .map_err(|error| scan_error(root, &cue_path, error))?;
+            if ext_lower(&file) != "cue" {
+                continue;
+            }
+            if let Some(bytes) =
+                read_sidecar(&file).map_err(|error| scan_error(root, &file, error))?
+            {
+                parsed.push(parse_cue(&decode_text(&bytes)));
+            }
+        }
+        result.insert(
+            dir,
+            FolderIndex {
+                song_count: folder.song_count,
+                next_position: 0,
+                cover,
+                cue: CueIndex::new(parsed),
+            },
+        );
+    }
+    Ok(result)
+}
+
+fn cached_meta<'a>(
+    file: &LibraryFile,
+    index: Option<&'a MetadataIndex>,
+    covers: Option<&Path>,
+) -> Option<&'a FileMeta> {
+    let existing = index?.files.get(&file.relative)?;
+    if Some(existing.stamp) != file.stamp || existing.meta.needs_cover_retry {
+        return None;
+    }
+    if let Some(key) = &existing.meta.cover_key {
+        if !is_cover_key(key) {
+            return None;
+        }
+        let covers = covers?;
+        server::resolve_file_within(covers, &covers.join(key)).ok()?;
+    }
+    Some(&existing.meta)
+}
+
+fn track_from_metadata(
+    root: &Path,
+    file: &LibraryFile,
+    meta: &FileMeta,
+    folder: Option<&mut FolderIndex>,
+) -> Track {
+    let dir = file.path.parent().unwrap_or(root);
+    let name = file
+        .path
+        .file_name()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let stem = file
+        .path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let dir_name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("未知专辑");
+    let (cue, cue_track, cover) = match folder {
+        Some(folder) => {
+            let position = folder.next_position;
+            folder.next_position += 1;
+            let (cue, track) = folder
+                .cue
+                .entries_for(&file.path, position, folder.song_count);
+            (cue, track, folder.cover.as_ref())
+        }
+        None => (None, None, None),
+    };
+
+    let title = first_text([
+        meta.title.as_str(),
+        cue_track.map_or("", |track| &track.title),
+        stem,
+    ]);
+    let folder_artist = dir
+        .parent()
+        .filter(|parent| parent.starts_with(root) && *parent != root)
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let artist = first_text([
+        meta.artist.as_str(),
+        cue_track.map_or("", |track| &track.performer),
+        cue.map_or("", |cue| &cue.performer),
+        folder_artist,
+        "未知艺术家",
+    ]);
+    let album = first_text([
+        meta.album.as_str(),
+        cue.map_or("", |cue| &cue.title),
+        &strip_date_prefix(dir_name),
+    ]);
+    let album_artist = first_text([
+        meta.album_artist.as_str(),
+        cue.map_or("", |cue| &cue.performer),
+    ]);
+    let date: String = cue
+        .map_or("", |cue| cue.date.as_str())
+        .chars()
+        .take(4)
+        .collect();
+    let folder_year: String = dir_name.chars().take_while(char::is_ascii_digit).collect();
+    let year = first_text([
+        meta.year.as_str(),
+        date.as_str(),
+        if folder_year.len() == 4 {
+            &folder_year
+        } else {
+            ""
+        },
+    ]);
+    let track_no = if meta.track_no != 0 {
+        meta.track_no
+    } else {
+        cue_track
+            .map(|track| track.no)
+            .filter(|&no| no != 0)
+            .or_else(|| leading_number(stem))
+            .unwrap_or(0)
+    };
+
+    let ext = ext_lower(&file.path);
+    let folder_cover = cover.filter(|_| meta.cover_key.is_none());
+    Track {
+        path: file.relative.clone(),
+        native_path: file.path.to_string_lossy().into_owned(),
+        name: name.to_owned(),
+        dir_path: relative_text(root, dir),
+        title,
+        artist,
+        album,
+        album_artist,
+        year,
+        track_no,
+        disc_no: meta.disc_no,
+        composer: meta.composer.clone(),
+        duration: meta.duration,
+        format: ext.to_ascii_uppercase(),
+        sample_rate: meta.sample_rate,
+        bits_per_sample: meta.bits_per_sample,
+        channels: meta.channels,
+        cover_key: meta.cover_key.clone(),
+        cover_path: folder_cover.map(|(path, _)| path.clone()),
+        cover_revision: folder_cover.and_then(|(_, revision)| revision.clone()),
+        lyrics: String::new(),
+        embedded_lyrics: String::new(),
+        needs_convert: matches!(ext.as_str(), "ape" | "dsf" | "dff"),
+    }
+}
+
+fn first_text<const N: usize>(options: [&str; N]) -> String {
+    options
+        .into_iter()
+        .find(|value| !value.trim().is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn scan_with_index<F>(
+    root: &Path,
+    previous: Option<&MetadataIndex>,
+    progress: F,
+) -> Result<ScanResult, String>
 where
     F: Fn(usize, usize) + Sync,
 {
-    let root_path = PathBuf::from(root);
-    if !root_path.is_dir() {
-        return Vec::new();
-    }
-
-    let mut files: Vec<PathBuf> = WalkDir::new(&root_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| !should_skip_dir(entry, &root_path))
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file() && is_audio(entry.path()))
-        .map(|entry| entry.into_path())
-        .collect();
-
-    files.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    let (files, folders, mut report) = library_files(root)?;
+    let mut folders = index_folders(root, folders)?;
+    let covers = embedded_cover_cache(root, true);
     let total = files.len();
-    if total == 0 {
-        return Vec::new();
-    }
-
-    // 限制并行线程数：给 WebView2 和系统 UI 留出核心，扫描大曲库时界面不卡死
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().saturating_sub(1).clamp(1, 6))
         .unwrap_or(2);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
 
     let counter = AtomicUsize::new(0);
-    let last_emit = Mutex::new(Instant::now() - Duration::from_secs(1));
-    let emit_progress = |done: usize| {
-        if done == total {
-            progress(done, total);
-            return;
+    let last_emit = Mutex::new((Instant::now() - Duration::from_secs(1), 0));
+    let metadata_for = |file: &LibraryFile| -> Result<std::borrow::Cow<'_, FileMeta>, String> {
+        let cached = cached_meta(file, previous, covers.as_deref());
+        let data = match cached {
+            Some(meta) => std::borrow::Cow::Borrowed(meta),
+            None => std::borrow::Cow::Owned(
+                read_meta(&file.path, covers.as_deref())
+                    .map_err(|err| scan_error(root, &file.path, err))?,
+            ),
+        };
+        // A concurrent copy/tag write can change the file during parsing. Retry as a new scan
+        // instead of persisting a mixed snapshot or a fingerprint for different metadata.
+        let after =
+            fs::symlink_metadata(&file.path).map_err(|err| scan_error(root, &file.path, err))?;
+        if !after.is_file() || file.stamp != FileStamp::from_metadata(&after) {
+            return Err(scan_error(
+                root,
+                &file.path,
+                "文件在扫描时发生变化，请重新扫描",
+            ));
         }
-        if let Ok(mut guard) = last_emit.try_lock() {
-            if guard.elapsed() >= Duration::from_millis(80) {
-                *guard = Instant::now();
+        let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut last) = last_emit.try_lock() {
+            if done < total && done > last.1 && last.0.elapsed() >= Duration::from_millis(80) {
+                *last = (Instant::now(), done);
                 progress(done, total);
             }
         }
+        Ok(data)
     };
 
-    let run_scan = || {
-        files
-            .par_iter()
-            .map(|file| {
-                let meta = read_meta(file);
-                let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
-                emit_progress(done);
-                meta
-            })
-            .collect::<Vec<FileMeta>>()
+    let metas = if files.is_empty() {
+        Vec::new()
+    } else {
+        match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+            Ok(pool) => pool.install(|| {
+                files
+                    .par_iter()
+                    .map(metadata_for)
+                    .collect::<Result<Vec<_>, _>>()
+            })?,
+            Err(_) => files
+                .iter()
+                .map(metadata_for)
+                .collect::<Result<Vec<_>, _>>()?,
+        }
     };
 
-    let metas: Vec<FileMeta> = match pool {
-        Ok(pool) => pool.install(run_scan),
-        Err(_) => run_scan(),
-    };
-
-    let mut by_dir: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-    for file in &files {
-        let dir = file.parent().unwrap_or(&root_path).to_path_buf();
-        by_dir.entry(dir).or_default().push(file.clone());
-    }
-    for list in by_dir.values_mut() {
-        list.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-    }
-
-    let mut cover_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
-    let mut cue_cache: HashMap<PathBuf, Option<Cue>> = HashMap::new();
-
-    let mut tracks = Vec::with_capacity(files.len());
-
-    for (index, file) in files.iter().enumerate() {
-        let meta = &metas[index];
-        let dir = file.parent().unwrap_or(&root_path).to_path_buf();
-        let rel = file
-            .strip_prefix(&root_path)
-            .unwrap_or(file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let dir_rel = dir
-            .strip_prefix(&root_path)
-            .unwrap_or(&dir)
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        let mut title = meta.title.clone();
-        let mut artist = meta.artist.clone();
-        let mut album = meta.album.clone();
-        let mut album_artist = meta.album_artist.clone();
-        let mut year = meta.year.clone();
-        let mut track_no = meta.track_no;
-        let duration = meta.duration;
-        let embedded_lyrics = meta.embedded_lyrics.clone();
-        let cover_key = meta.cover_key.clone();
-
-        // 同目录 .cue 补全
-        let dir_files = by_dir
-            .get(&dir)
-            .map(|list| list.as_slice())
-            .unwrap_or_else(|| std::slice::from_ref(file));
-        let position = dir_files.iter().position(|item| item == file);
-        let cue_track = {
-            let file_number = leading_number(
-                file.file_stem().and_then(|stem| stem.to_str()).unwrap_or("")
-            );
-            let cue = find_folder_cue(&dir, &mut cue_cache);
-            let matched = match (cue, position) {
-                (Some(cue), Some(index)) if cue.tracks.len() == dir_files.len() => cue.tracks.get(index),
-                (Some(cue), _) => file_number.and_then(|no| cue.tracks.iter().find(|track| track.no == no)),
-                _ => None,
-            };
-            matched.map(|track| CueTrack {
-                no: track.no,
-                title: track.title.clone(),
-                performer: track.performer.clone(),
-            })
-        };
-
-        let cue_album = cue_cache.get(&dir).and_then(|value| value.as_ref()).map(|cue| {
-            (cue.title.clone(), cue.performer.clone(), cue.date.clone())
-        });
-
-        if title.is_empty() {
-            if let Some(track) = &cue_track {
-                title = track.title.clone();
-            }
-        }
-        if title.is_empty() {
-            title = file
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("")
-                .to_string();
-        }
-
-        if artist.is_empty() {
-            if let Some(track) = &cue_track {
-                artist = track.performer.clone();
-            }
-        }
-        if artist.is_empty() {
-            if let Some((_, performer, _)) = &cue_album {
-                artist = performer.clone();
-            }
-        }
-        // 目录结构兜底：Artist/1973.03.01 - Album/01.flac
-        if artist.is_empty() {
-            if let Some(parent) = dir.parent() {
-                if parent != root_path.as_path() {
-                    if let Some(name) = parent.file_name().and_then(|value| value.to_str()) {
-                        if !name.trim().is_empty() {
-                            artist = name.to_string();
-                        }
-                    }
-                }
-            }
-        }
-        if artist.is_empty() {
-            artist = "未知艺术家".to_string();
-        }
-
-        if album.is_empty() {
-            if let Some((cue_title, _, _)) = &cue_album {
-                album = cue_title.clone();
-            }
-        }
-        if album.is_empty() {
-            album = strip_date_prefix(
-                dir.file_name().and_then(|name| name.to_str()).unwrap_or("未知专辑")
+    report.cached_files = metas
+        .iter()
+        .filter(|meta| matches!(meta, std::borrow::Cow::Borrowed(_)))
+        .count();
+    // CUE / folder art are intentionally just-in-time. When all audio fingerprints
+    // and paths match, even a useful CUE/cover refresh need not rewrite the index.
+    let unchanged =
+        previous.is_some_and(|older| older.files.len() == total && report.cached_files == total);
+    let mut index = (!unchanged).then(|| MetadataIndex {
+        root: root.to_path_buf(),
+        files: HashMap::with_capacity(total),
+    });
+    let mut tracks = Vec::with_capacity(total);
+    for (file, meta) in files.iter().zip(metas) {
+        report.metadata_fallbacks += usize::from(meta.metadata_fallback);
+        let dir = file.path.parent().unwrap_or(root);
+        tracks.push(track_from_metadata(root, file, &meta, folders.get_mut(dir)));
+        if let (Some(index), Some(stamp)) = (&mut index, file.stamp) {
+            index.files.insert(
+                file.relative.clone(),
+                CachedMeta {
+                    stamp,
+                    meta: meta.into_owned(),
+                },
             );
         }
-
-        if album_artist.is_empty() {
-            if let Some((_, performer, _)) = &cue_album {
-                album_artist = performer.clone();
-            }
-        }
-
-        if year.is_empty() {
-            if let Some((_, _, date)) = &cue_album {
-                year = date.chars().take(4).collect();
-            }
-        }
-        // 文件夹名以年份开头时（1973.03.01 - ...）兜底年份
-        if year.is_empty() {
-            let folder = dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
-            let digits: String = folder.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-            if digits.len() == 4 {
-                year = digits;
-            }
-        }
-
-        if track_no == 0 {
-            if let Some(track) = &cue_track {
-                track_no = track.no;
-            }
-        }
-        if track_no == 0 {
-            if let Some(no) = leading_number(
-                file.file_stem().and_then(|stem| stem.to_str()).unwrap_or("")
-            ) {
-                track_no = no;
-            }
-        }
-
-        let ext = ext_lower(file);
-        let needs_convert = matches!(ext.as_str(), "ape" | "dsf" | "dff");
-
-
-        // 歌词改为播放时通过 read_track_lyrics 按需读取，避免扫描阶段读盘和塞爆 IPC
-        let lyrics = String::new();
-
-        let cover_path = if cover_key.is_none() {
-            find_folder_cover(&dir, &mut cover_cache).map(|path| path.to_string_lossy().to_string())
-        } else {
-            None
-        };
-
-        tracks.push(Track {
-            path: rel,
-            native_path: file.to_string_lossy().to_string(),
-            name: file.file_name().and_then(|name| name.to_str()).unwrap_or("").to_string(),
-            dir_path: dir_rel,
-            title,
-            artist,
-            album,
-            album_artist,
-            year,
-            track_no,
-            disc_no: meta.disc_no,
-            composer: meta.composer.clone(),
-            duration,
-            format: ext.to_ascii_uppercase(),
-            sample_rate: meta.sample_rate,
-            bits_per_sample: meta.bits_per_sample,
-            channels: meta.channels,
-            cover_key,
-            cover_path,
-            lyrics,
-            embedded_lyrics,
-            needs_convert,
-        });
     }
+    report.supported = tracks.len();
+    progress(total, total);
+    Ok(ScanResult {
+        tracks,
+        report,
+        updated_index: index,
+    })
+}
 
-    tracks
+pub fn scan_with_progress<F>(root: &Path, progress: F) -> Result<ScanResult, String>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    let previous = previous_index(root);
+    scan_with_index(root, previous.as_deref(), progress)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestLibrary(PathBuf);
+
+    impl TestLibrary {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "marlou-scan-test-{}-{}",
+                std::process::id(),
+                TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(fs::canonicalize(&path).unwrap())
+        }
+    }
+
+    impl Drop for TestLibrary {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_wav(path: &Path, samples: u32) {
+        let sample_bytes = samples * 2;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + sample_bytes).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(8_000u32.to_le_bytes());
+        bytes.extend(16_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend(sample_bytes.to_le_bytes());
+        bytes.resize(44 + sample_bytes as usize, 0);
+        fs::write(path, bytes).unwrap();
+    }
 
     #[test]
     fn decodes_utf8_bom_utf16_and_gbk() {
@@ -869,5 +1401,93 @@ mod tests {
         assert_eq!(cue.tracks[0].no, 1);
         assert_eq!(cue.tracks[0].title, "In The Flesh?");
         assert_eq!(cue.tracks[0].performer, "Pink Floyd");
+    }
+
+    #[test]
+    fn distinguishes_valid_empty_from_unavailable_and_non_directory() {
+        let root = TestLibrary::new();
+        let empty = scan_with_index(&root.0, None, |_, _| {}).unwrap();
+        assert_eq!(empty.report.total_files, 0);
+        assert!(empty.tracks.is_empty());
+        assert!(scan_with_index(&root.0.join("offline"), None, |_, _| {}).is_err());
+        let regular_file = root.0.join("not-a-folder.txt");
+        fs::write(&regular_file, "notes").unwrap();
+        assert!(scan_with_index(&regular_file, None, |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn reuses_unchanged_metadata_without_stale_cue_or_cover_urls() {
+        let workspace = TestLibrary::new();
+        let root = workspace.0.join("音乐 库");
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let first = root.join("01 first.wav");
+        let second = root.join("02 second.wav");
+        write_wav(&first, 800);
+        write_wav(&second, 1600);
+        let cover = root.join("cover.jpg");
+        fs::write(root.join("a.jpg"), "alternate").unwrap();
+        fs::write(&cover, "initial version").unwrap();
+        fs::write(root.join("recording.wma"), "unchecked unsupported format").unwrap();
+        fs::write(root.join("notes.txt"), "not audio").unwrap();
+        fs::create_dir(root.join(".ignored")).unwrap();
+        write_wav(&root.join(".ignored/test.wav"), 800);
+
+        let cue = root.join("album.cue");
+        let cue_text = "TITLE \"A Music Album\"\nFILE \"02 second.wav\" WAVE\n TRACK 01 AUDIO\n TITLE \"Second song\"\nFILE \"01 first.wav\" WAVE\n TRACK 02 AUDIO\n TITLE \"First song\"\n";
+        fs::write(&cue, cue_text).unwrap();
+        let original = scan_with_index(&root, None, |_, _| {}).unwrap();
+        assert_eq!(original.report.total_files, 7);
+        assert_eq!(original.report.supported, 2);
+        assert_eq!(original.report.unsupported, 1);
+        assert_eq!(original.report.by_ext, vec![("wma".to_owned(), 1)]);
+        assert_eq!(original.report.samples[0].path, "recording.wma");
+        assert_eq!(original.report.skipped_dirs[0].path, ".ignored");
+        assert_eq!(original.report.cached_files, 0);
+        assert_eq!(original.tracks[0].title, "First song");
+        assert_eq!(original.tracks[0].track_no, 2);
+        assert!(original.tracks[0].duration > 0.0);
+        assert_eq!(original.tracks[0].cover_path.as_deref(), cover.to_str());
+        let previous_cover = original.tracks[0].cover_revision.as_ref().unwrap();
+
+        // Match the on-disk cache path used on a fresh app start.
+        let index_path = workspace.0.join("index.json");
+        let json = serde_json::to_vec(original.updated_index.as_ref().unwrap()).unwrap();
+        replace_file_atomic(&index_path, &json).unwrap();
+        let older = read_index(&index_path, &root).unwrap();
+
+        fs::write(&cue, cue_text.replace("First song", "First song updated")).unwrap();
+        fs::write(&cover, "new larger cover contents").unwrap();
+        let reused = scan_with_index(&root, Some(&older), |_, _| {}).unwrap();
+        assert_eq!(reused.report.cached_files, 2);
+        assert_eq!(reused.tracks[0].title, "First song updated");
+        assert_ne!(
+            reused.tracks[0].cover_revision.as_ref().unwrap(),
+            previous_cover
+        );
+        assert!(reused.updated_index.is_none());
+
+        write_wav(&first, 2400);
+        fs::remove_file(&second).unwrap();
+        write_wav(&root.join("03 added.wav"), 800);
+        let changed = scan_with_index(&root, Some(&older), |_, _| {}).unwrap();
+        assert_eq!(changed.report.cached_files, 0);
+        assert_eq!(changed.report.supported, 2);
+        assert!(changed.tracks[0].duration > original.tracks[0].duration);
+        assert_eq!(changed.tracks[1].title, "03 added");
+        assert!(!changed
+            .updated_index
+            .unwrap()
+            .files
+            .contains_key("02 second.wav"));
+    }
+
+    #[test]
+    fn does_not_label_a_single_album_file_as_one_of_its_virtual_tracks() {
+        let cue = parse_cue("TITLE \"Whole Album\"\nFILE \"Album.flac\" WAVE\nTRACK 01 AUDIO\nTITLE \"First Song\"\nTRACK 02 AUDIO\nTITLE \"Second Song\"");
+        let index = CueIndex::new(vec![cue]);
+        let (album, track) = index.entries_for(Path::new("Album.flac"), 0, 1);
+        assert_eq!(album.unwrap().title, "Whole Album");
+        assert!(track.is_none());
     }
 }

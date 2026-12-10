@@ -9,6 +9,7 @@ use std::thread;
 
 use image::imageops::FilterType;
 use percent_encoding::percent_decode_str;
+use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::artists;
@@ -16,22 +17,169 @@ use crate::bass;
 use crate::scan;
 
 static COVERS_DIR: OnceLock<PathBuf> = OnceLock::new();
-static ALLOWED_ROOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static DEV_ORIGIN: OnceLock<String> = OnceLock::new();
+static LIBRARY_ROOTS: Mutex<LibraryRoots> = Mutex::new(LibraryRoots {
+    storage: None,
+    active: None,
+    pending: None,
+});
 static PCM_INFO_CACHE: OnceLock<Mutex<HashMap<String, (u32, u16)>>> = OnceLock::new();
 
 fn pcm_info_cache() -> &'static Mutex<HashMap<String, (u32, u16)>> {
     PCM_INFO_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn allowed_root_lock() -> &'static Mutex<Option<PathBuf>> {
-    ALLOWED_ROOT.get_or_init(|| Mutex::new(None))
+#[derive(Clone, Deserialize, Serialize)]
+struct LibraryRoot {
+    display: String,
+    canonical: PathBuf,
 }
 
-pub fn set_allowed_root(dir: PathBuf) {
-    let canonical = fs::canonicalize(&dir).unwrap_or(dir);
-    if let Ok(mut guard) = allowed_root_lock().lock() {
-        *guard = Some(canonical);
+struct LibraryRoots {
+    storage: Option<PathBuf>,
+    active: Option<LibraryRoot>,
+    pending: Option<LibraryRoot>,
+}
+
+pub struct NativeLibraryScan {
+    selection: LibraryRoot,
+    new_selection: bool,
+}
+
+impl NativeLibraryScan {
+    pub fn root(&self) -> &Path {
+        &self.selection.canonical
     }
+}
+
+fn library_roots() -> Result<std::sync::MutexGuard<'static, LibraryRoots>, String> {
+    LIBRARY_ROOTS
+        .lock()
+        .map_err(|_| "无法访问曲库授权状态".to_string())
+}
+
+fn library_root_on_disk(file: &Path) -> io::Result<Option<LibraryRoot>> {
+    let mut file = match File::open(file) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut bytes = Vec::new();
+    (&mut file).take(128 * 1024).read_to_end(&mut bytes)?;
+    let root: LibraryRoot = serde_json::from_slice(&bytes)?;
+    if !Path::new(&root.display).is_absolute() || !root.canonical.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "无效的曲库路径"));
+    }
+    Ok(Some(root))
+}
+
+pub fn restore_library_selection(app_data: &Path) -> Result<(), String> {
+    let storage = app_data.join("native-library-root-v1.json");
+    let saved = library_root_on_disk(&storage);
+    let mut roots = library_roots()?;
+    roots.storage = Some(storage);
+    roots.active = None;
+    roots.pending = None;
+    // Keep the native grant if a previously selected drive is temporarily offline.
+    // Unlike web storage, this file is written only after a native picker selection.
+    roots.active = saved.map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+fn existing_directory(path: &Path) -> io::Result<PathBuf> {
+    let canonical = fs::canonicalize(path)?;
+    if !fs::metadata(&canonical)?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "不是文件夹"));
+    }
+    Ok(canonical)
+}
+
+fn library_dir_error(err: io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::NotFound => "找不到曲库文件夹，请确认磁盘或网络共享已连接".to_string(),
+        io::ErrorKind::PermissionDenied => "当前没有读取曲库文件夹的权限".to_string(),
+        _ => format!("无法打开曲库文件夹：{err}"),
+    }
+}
+
+pub fn record_picker_selection(path: PathBuf) -> Result<String, String> {
+    if !path.is_absolute() {
+        return Err("系统没有返回完整的曲库路径".to_string());
+    }
+    let display = path
+        .to_str()
+        .ok_or("曲库路径包含无法显示的字符")?
+        .to_owned();
+    let canonical = existing_directory(&path).map_err(library_dir_error)?;
+    library_roots()?.pending = Some(LibraryRoot {
+        display: display.clone(),
+        canonical,
+    });
+    Ok(display)
+}
+
+pub fn selected_library_root() -> Option<String> {
+    library_roots()
+        .ok()?
+        .active
+        .as_ref()
+        .map(|root| root.display.clone())
+}
+
+pub fn verify_library_root(path: &str) -> Result<(), String> {
+    if selected_library_root().as_deref() == Some(path) {
+        Ok(())
+    } else {
+        Err("请先使用系统文件夹选择器授权曲库".to_string())
+    }
+}
+
+fn validate_selection(selection: &LibraryRoot) -> Result<(), String> {
+    let current = existing_directory(Path::new(&selection.display)).map_err(library_dir_error)?;
+    if current == selection.canonical {
+        Ok(())
+    } else {
+        Err("上次选中的曲库已指向其他位置，请重新选择文件夹".to_string())
+    }
+}
+
+pub fn begin_library_scan(display: &str) -> Result<NativeLibraryScan, String> {
+    let job = {
+        let mut roots = library_roots()?;
+        if roots
+            .pending
+            .as_ref()
+            .is_some_and(|root| root.display == display)
+        {
+            NativeLibraryScan {
+                selection: roots.pending.take().unwrap(),
+                new_selection: true,
+            }
+        } else if let Some(selection) = roots.active.as_ref().filter(|root| root.display == display)
+        {
+            NativeLibraryScan {
+                selection: selection.clone(),
+                new_selection: false,
+            }
+        } else {
+            return Err("请先使用系统文件夹选择器授权曲库".to_string());
+        }
+    };
+    validate_selection(&job.selection)?;
+    Ok(job)
+}
+
+pub fn finish_library_scan(job: NativeLibraryScan) -> Result<(), String> {
+    validate_selection(&job.selection)?;
+    if job.new_selection {
+        let mut roots = library_roots()?;
+        let storage = roots.storage.as_ref().ok_or("无法打开曲库授权设置目录")?;
+        let bytes = serde_json::to_vec(&job.selection).map_err(|err| err.to_string())?;
+        scan::replace_file_atomic(storage, &bytes)
+            .map_err(|err| format!("无法保存新曲库的授权，已保留之前的曲库：{err}"))?;
+        roots.active = Some(job.selection);
+    }
+    Ok(())
 }
 
 pub fn set_covers_dir(dir: PathBuf) {
@@ -43,10 +191,7 @@ fn is_allowed_origin(origin: &str) -> bool {
     o == "http://tauri.localhost"
         || o == "https://tauri.localhost"
         || o == "tauri://localhost"
-        || o.starts_with("http://127.0.0.1:")
-        || o == "http://127.0.0.1"
-        || o.starts_with("http://localhost:")
-        || o == "http://localhost"
+        || DEV_ORIGIN.get().is_some_and(|origin| origin == &o)
 }
 
 fn append_cors_headers(request: &Request, headers: &mut Vec<Header>) {
@@ -54,73 +199,162 @@ fn append_cors_headers(request: &Request, headers: &mut Vec<Header>) {
     headers.push(Header::from_bytes(&b"Vary"[..], &b"Origin"[..]).unwrap());
     match header_string(request, "Origin") {
         Some(origin) if is_allowed_origin(&origin) => {
-            if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes()) {
+            if let Ok(h) =
+                Header::from_bytes(&b"Access-Control-Allow-Origin"[..], origin.as_bytes())
+            {
                 headers.push(h);
             }
         }
         None => {
             headers.push(
-                Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"http://tauri.localhost"[..]).unwrap(),
+                Header::from_bytes(
+                    &b"Access-Control-Allow-Origin"[..],
+                    &b"http://tauri.localhost"[..],
+                )
+                .unwrap(),
             );
         }
         Some(_) => {}
     }
 }
 
-fn is_allowed_media_ext(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str(),
-        "mp3"
-            | "flac"
-            | "wav"
-            | "m4a"
-            | "aac"
-            | "ogg"
-            | "oga"
-            | "opus"
-            | "ape"
-            | "dsf"
-            | "dff"
-            | "jpg"
-            | "jpeg"
-            | "png"
-            | "webp"
-            | "bmp"
-    )
+fn active_root() -> Option<LibraryRoot> {
+    library_roots().ok()?.active.clone()
 }
 
-/* 限制 /media 和 /pcm 仅可访问允许的媒体格式，且必须位于已选音乐库目录树内（防路径穿越与任意文件读取） */
-fn resolve_allowed_media(path: &Path) -> Option<PathBuf> {
-    if !is_allowed_media_ext(path) {
-        return None;
+pub fn inspect_file_within(root: &Path, path: &Path) -> io::Result<(PathBuf, fs::Metadata)> {
+    if !path.is_absolute()
+        || !path.starts_with(root)
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        // Relative or out-of-scope paths are never resolved for media requests.
+        // A native display path (e.g. C:\Music) is normalized by its caller first.
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "文件不在指定目录内",
+        ));
     }
-    let canonical = fs::canonicalize(path).ok()?;
-    if let Ok(guard) = allowed_root_lock().lock() {
-        if let Some(root) = guard.as_ref() {
-            if !canonical.starts_with(root) {
-                return None;
-            }
+    let canonical = fs::canonicalize(path)?;
+    if !canonical.starts_with(root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "文件不在指定目录内",
+        ));
+    }
+    let metadata = fs::metadata(&canonical)?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "不是普通文件"));
+    }
+    Ok((canonical, metadata))
+}
+
+pub fn resolve_file_within(root: &Path, path: &Path) -> io::Result<PathBuf> {
+    inspect_file_within(root, path).map(|(canonical, _)| canonical)
+}
+
+fn resolve_library_file(path: &Path, audio_only: bool, root: &LibraryRoot) -> Option<PathBuf> {
+    let canonical_input = if path.starts_with(&root.canonical) {
+        path.to_path_buf()
+    } else {
+        let relative = path.strip_prefix(Path::new(&root.display)).ok()?;
+        root.canonical.join(relative)
+    };
+    let file = resolve_file_within(&root.canonical, &canonical_input).ok()?;
+    if scan::is_audio(&file) || (!audio_only && scan::is_image(&file)) {
+        Some(file)
+    } else {
+        None
+    }
+}
+
+pub fn resolve_track(path: &Path) -> Option<PathBuf> {
+    resolve_library_file(path, true, &active_root()?)
+}
+
+pub fn resolve_track_and_lyrics(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let root = active_root()?;
+    let track = resolve_library_file(path, true, &root)?;
+    let lyric = resolve_file_within(&root.canonical, &track.with_extension("lrc"))
+        .ok()
+        .filter(|candidate| {
+            candidate
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lrc"))
+        });
+    Some((track, lyric))
+}
+
+// Some BASS plugins require conventional Windows paths. Never rewrite a path
+// if Win32 would resolve the result to a different file; keep UNC paths valid.
+pub fn decoder_path(path: &Path) -> Result<String, String> {
+    let native = path.to_str().ok_or("音乐文件路径包含无法显示的字符")?;
+    #[cfg(windows)]
+    if let Some(short) = native.strip_prefix(r"\\?\") {
+        let simple = match short.strip_prefix("UNC\\") {
+            Some(unc) => format!(r"\\{unc}"),
+            None => short.to_string(),
+        };
+        let simple_path = Path::new(&simple);
+        if simple_path.is_absolute() && fs::canonicalize(simple_path).ok().as_deref() == Some(path)
+        {
+            return Ok(simple);
         }
     }
-    Some(canonical)
+    Ok(native.to_string())
 }
 
-pub fn start() -> u16 {
-    let server = Server::http("127.0.0.1:0").expect("媒体服务器启动失败");
+#[derive(Clone, Serialize)]
+pub struct MediaServerInfo {
+    pub port: u16,
+    pub token: String,
+}
+
+fn matches_capability(expected: &str, received: &str) -> bool {
+    expected.len() == received.len()
+        && expected
+            .bytes()
+            .zip(received.bytes())
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+pub fn start(dev_origin: Option<String>) -> io::Result<MediaServerInfo> {
+    if let Some(origin) = dev_origin {
+        let _ = DEV_ORIGIN.set(origin);
+    }
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).map_err(|err| io::Error::other(err.to_string()))?;
+    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let server = Server::http("127.0.0.1:0").map_err(io::Error::other)?;
     let port = server
         .server_addr()
         .to_ip()
-        .map(|addr| addr.port())
-        .unwrap_or(0);
+        .ok_or_else(|| io::Error::other("无法取得媒体服务端口"))?
+        .port();
 
     eprintln!("[server] listening on 127.0.0.1:{port}");
 
+    let capability = token.clone();
     thread::spawn(move || {
         for request in server.incoming_requests() {
+            let authorized = query_param(request.url(), "token")
+                .is_some_and(|candidate| matches_capability(&capability, &candidate));
+            let origin = header_string(&request, "Origin");
+            if !authorized
+                || origin
+                    .as_deref()
+                    .is_some_and(|value| !is_allowed_origin(value))
+            {
+                let _ = request.respond(Response::empty(StatusCode(403)));
+                continue;
+            }
+            if !matches!(request.method(), Method::Get | Method::Head) {
+                let _ = request.respond(Response::empty(StatusCode(405)));
+                continue;
+            }
             // 每个请求单独开线程：APE/DSD 的 PCM 流会长时间占用连接，
             // 不能把封面和别的播放请求一起堵住
             thread::spawn(move || {
@@ -131,7 +365,7 @@ pub fn start() -> u16 {
         }
     });
 
-    port
+    Ok(MediaServerInfo { port, token })
 }
 
 fn handle(request: Request) -> io::Result<()> {
@@ -248,20 +482,31 @@ fn parse_thumb_width(url: &str) -> Option<u32> {
 }
 
 fn thumb_cache_path(source: &Path, width: u32) -> Option<PathBuf> {
-    let dir = COVERS_DIR.get()?.join("thumbs");
-    let _ = fs::create_dir_all(&dir);
+    let covers_root = COVERS_DIR.get()?;
+    let dir = covers_root.join("thumbs");
+    fs::create_dir_all(&dir).ok()?;
+    let dir = fs::canonicalize(dir).ok()?;
+    if !dir.starts_with(covers_root) {
+        return None;
+    }
     let meta = fs::metadata(source).ok()?;
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let created = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
 
     let mut hasher = DefaultHasher::new();
     source.to_string_lossy().hash(&mut hasher);
     meta.len().hash(&mut hasher);
     mtime.hash(&mut hasher);
+    created.hash(&mut hasher);
     width.hash(&mut hasher);
     Some(dir.join(format!("{:016x}_{width}.jpg", hasher.finish())))
 }
@@ -270,11 +515,19 @@ fn thumb_cache_path(source: &Path, width: u32) -> Option<PathBuf> {
 fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Result<()> {
     let cache_path = thumb_cache_path(source, width);
     if let Some(ref cp) = cache_path {
-        if let Ok(cached) = fs::read(cp) {
+        if let Some(cached) = COVERS_DIR
+            .get()
+            .and_then(|root| resolve_file_within(root, cp).ok())
+            .and_then(|file| fs::read(file).ok())
+        {
             let len = cached.len();
             let mut headers = vec![
                 Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap(),
-                Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
+                Header::from_bytes(
+                    &b"Cache-Control"[..],
+                    &b"public, max-age=604800, immutable"[..],
+                )
+                .unwrap(),
             ];
             append_cors_headers(&request, &mut headers);
             return request.respond(Response::new(
@@ -297,7 +550,11 @@ fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Resul
         let len = raw.len();
         let mut headers = vec![
             Header::from_bytes(&b"Content-Type"[..], mime_for(source).as_bytes()).unwrap(),
-            Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
+            Header::from_bytes(
+                &b"Cache-Control"[..],
+                &b"public, max-age=604800, immutable"[..],
+            )
+            .unwrap(),
         ];
         append_cors_headers(&request, &mut headers);
         return request.respond(Response::new(
@@ -329,7 +586,11 @@ fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Resul
         let len = bytes.len();
         let mut headers = vec![
             Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap(),
-            Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
+            Header::from_bytes(
+                &b"Cache-Control"[..],
+                &b"public, max-age=604800, immutable"[..],
+            )
+            .unwrap(),
         ];
         append_cors_headers(&request, &mut headers);
         return request.respond(Response::new(
@@ -363,10 +624,11 @@ fn serve_file(request: Request, url: &str) -> io::Result<()> {
         None => return request.respond(Response::empty(StatusCode(404))),
     };
 
-    let file_path = match resolve_allowed_media(Path::new(&path)) {
-        Some(p) => p,
-        None => return request.respond(Response::empty(StatusCode(403))),
-    };
+    let file_path =
+        match active_root().and_then(|root| resolve_library_file(Path::new(&path), false, &root)) {
+            Some(p) => p,
+            None => return request.respond(Response::empty(StatusCode(403))),
+        };
     if let Some(width) = parse_thumb_width(url) {
         if mime_for(&file_path).starts_with("image/") {
             return serve_resized_image(request, &file_path, width);
@@ -400,10 +662,11 @@ fn serve_file(request: Request, url: &str) -> io::Result<()> {
         Some(value) => match parse_range(value, size) {
             Some((start, end)) => (start, end, true),
             None => {
-                let headers = vec![
-                    Header::from_bytes(&b"Content-Range"[..], format!("bytes */{size}").as_bytes())
-                        .unwrap(),
-                ];
+                let headers = vec![Header::from_bytes(
+                    &b"Content-Range"[..],
+                    format!("bytes */{size}").as_bytes(),
+                )
+                .unwrap()];
                 return request.respond(Response::new(
                     StatusCode(416),
                     headers,
@@ -437,7 +700,11 @@ fn serve_file(request: Request, url: &str) -> io::Result<()> {
         );
     }
 
-    let status = if partial { StatusCode(206) } else { StatusCode(200) };
+    let status = if partial {
+        StatusCode(206)
+    } else {
+        StatusCode(200)
+    };
     if is_head {
         return request.respond(Response::new(
             status,
@@ -469,26 +736,27 @@ fn serve_file(request: Request, url: &str) -> io::Result<()> {
 }
 
 fn serve_cover(request: Request, url: &str) -> io::Result<()> {
+    let root = match active_root() {
+        Some(root) => root,
+        None => return request.respond(Response::empty(StatusCode(403))),
+    };
     let key = match query_param(url, "key") {
         Some(value) => value,
         None => return request.respond(Response::empty(StatusCode(404))),
     };
 
-    let dir = match COVERS_DIR.get() {
+    let dir = match scan::embedded_cover_cache(&root.canonical, false) {
         Some(dir) => dir,
         None => return request.respond(Response::empty(StatusCode(404))),
     };
 
-    let safe_name = Path::new(&key)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-
-    if safe_name.is_empty() {
+    if !scan::is_cover_key(&key) {
         return request.respond(Response::empty(StatusCode(404)));
     }
-
-    let file_path = dir.join(safe_name);
+    let file_path = match resolve_file_within(&dir, &dir.join(&key)) {
+        Ok(path) if scan::is_image(&path) => path,
+        _ => return request.respond(Response::empty(StatusCode(404))),
+    };
     if let Some(width) = parse_thumb_width(url) {
         return serve_resized_image(request, &file_path, width);
     }
@@ -501,7 +769,11 @@ fn serve_cover(request: Request, url: &str) -> io::Result<()> {
 
     let mut headers = vec![
         Header::from_bytes(&b"Content-Type"[..], mime_for(&file_path).as_bytes()).unwrap(),
-        Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
+        Header::from_bytes(
+            &b"Cache-Control"[..],
+            &b"public, max-age=604800, immutable"[..],
+        )
+        .unwrap(),
     ];
     append_cors_headers(&request, &mut headers);
 
@@ -526,12 +798,16 @@ fn serve_artist(request: Request, url: &str) -> io::Result<()> {
         None => return request.respond(Response::empty(StatusCode(404))),
     };
 
-    let file_path = match artists::image_for(&name, dir) {
+    let file_path = match artists::image_for(&name, dir)
+        .and_then(|path| resolve_file_within(dir, &path).ok())
+        .filter(|path| scan::is_image(path))
+    {
         Some(path) => path,
         None => {
-            let mut headers = vec![
-                Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=600"[..]).unwrap(),
-            ];
+            let mut headers =
+                vec![
+                    Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=600"[..]).unwrap(),
+                ];
             append_cors_headers(&request, &mut headers);
             return request.respond(Response::new(
                 StatusCode(404),
@@ -619,16 +895,18 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
         Some(value) => value,
         None => return request.respond(Response::empty(StatusCode(404))),
     };
-    let allowed_path = match resolve_allowed_media(Path::new(&path)) {
+    let allowed_path = match resolve_track(Path::new(&path)) {
         Some(p) => p,
         None => return request.respond(Response::empty(StatusCode(403))),
     };
-    // Windows canonicalize 会带 \\?\ 前缀，部分 BASS 插件不认，校验通过后去掉该前缀再交给 BASS
-    let raw_canon = allowed_path.to_string_lossy();
-    let path = raw_canon.strip_prefix(r"\\?\").unwrap_or(&raw_canon).to_string();
+    let path = match decoder_path(&allowed_path) {
+        Ok(path) => path,
+        Err(_) => return request.respond(Response::empty(StatusCode(404))),
+    };
 
     let mut duration = query_param(url, "dur")
         .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or(0.0);
 
     if duration <= 0.0 {
@@ -662,8 +940,15 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
         (r, c, Some(probe))
     };
 
-    let bytes_per_sec = rate as u64 * chans as u64 * 2;
-    let data_size = (duration * bytes_per_sec as f64).round() as u64;
+    let frame_bytes = u64::from(chans) * 2;
+    let bytes_per_sec = u64::from(rate) * frame_bytes;
+    let data_size = ((duration * f64::from(rate)).round() as u64).saturating_mul(frame_bytes);
+    let Ok(wav_data_size) = u32::try_from(data_size) else {
+        return request.respond(Response::empty(StatusCode(422)));
+    };
+    if wav_data_size > u32::MAX - 36 {
+        return request.respond(Response::empty(StatusCode(422)));
+    }
     let total = 44 + data_size;
 
     let range_header = header_string(&request, "Range");
@@ -695,7 +980,10 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
     };
 
     let stream = if offset_seconds <= 0.05 {
-        match reusable_stream.take().or_else(|| bass::PcmStream::open(&path, 0.0)) {
+        match reusable_stream
+            .take()
+            .or_else(|| bass::PcmStream::open(&path, 0.0))
+        {
             Some(stream) => stream,
             None => return request.respond(Response::empty(StatusCode(404))),
         }
@@ -708,7 +996,6 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
     };
 
     let header = if start < 44 {
-        let wav_data_size = u32::try_from(data_size).unwrap_or(u32::MAX - 36);
         let full = make_wav_header(rate, chans, wav_data_size);
         let from = start as usize;
         let to = (44u64.min(end + 1)) as usize;
@@ -740,7 +1027,11 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
         remaining: length,
     };
 
-    let status = if partial { StatusCode(206) } else { StatusCode(200) };
+    let status = if partial {
+        StatusCode(206)
+    } else {
+        StatusCode(200)
+    };
     request.respond(Response::new(
         status,
         headers,
@@ -748,4 +1039,69 @@ fn serve_pcm(request: Request, url: &str) -> io::Result<()> {
         Some(length as usize),
         None,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remembers_only_completed_native_selections_and_handles_offline_drive() {
+        let path = std::env::temp_dir().join(format!("marlou-auth-test-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let path = fs::canonicalize(path).unwrap();
+        let app_data = path.join("app-data");
+        let selection = path.join("Music A");
+        let candidate = path.join("Music B");
+        fs::create_dir(&selection).unwrap();
+        fs::create_dir(&candidate).unwrap();
+        restore_library_selection(&app_data).unwrap();
+        assert!(selected_library_root().is_none());
+        assert!(verify_library_root(selection.to_str().unwrap()).is_err());
+
+        let selected = record_picker_selection(selection.clone()).unwrap();
+        let scan = begin_library_scan(&selected).unwrap();
+        assert!(selected_library_root().is_none());
+        finish_library_scan(scan).unwrap();
+        assert_eq!(selected_library_root().as_deref(), Some(selected.as_str()));
+        verify_library_root(&selected).unwrap();
+
+        let mp3 = selection.join("test.mp3");
+        let lrc = selection.join("test.lrc");
+        fs::write(&mp3, "sample audio path").unwrap();
+        fs::write(&lrc, "[00:00.00]Hello").unwrap();
+        let (authorized, lyric_path) = resolve_track_and_lyrics(&mp3).unwrap();
+        assert_eq!(authorized, mp3);
+        assert_eq!(lyric_path.as_deref(), Some(lrc.as_path()));
+
+        let new_root = record_picker_selection(candidate.clone()).unwrap();
+        let failed_scan = begin_library_scan(&new_root).unwrap();
+        assert_eq!(failed_scan.root(), candidate);
+        // The caller abandons it on scan failure, before the native grant commit.
+        drop(failed_scan);
+        restore_library_selection(&app_data).unwrap();
+        assert_eq!(selected_library_root().as_deref(), Some(selected.as_str()));
+
+        let offline = path.join("offline");
+        fs::rename(&selection, &offline).unwrap();
+        restore_library_selection(&app_data).unwrap();
+        assert_eq!(selected_library_root().as_deref(), Some(selected.as_str()));
+        assert!(begin_library_scan(&selected).is_err());
+        fs::rename(&offline, &selection).unwrap();
+        assert!(begin_library_scan(&selected).is_ok());
+
+        let next = record_picker_selection(candidate).unwrap();
+        finish_library_scan(begin_library_scan(&next).unwrap()).unwrap();
+        restore_library_selection(&app_data).unwrap();
+        assert_eq!(selected_library_root().as_deref(), Some(next.as_str()));
+        restore_library_selection(&path.join("clean-app-data")).unwrap();
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn preserves_normal_media_range_positions() {
+        assert_eq!(parse_range("bytes=80-99", 200), Some((80, 99)));
+        assert_eq!(parse_range("bytes=180-", 200), Some((180, 199)));
+        assert_eq!(parse_range("bytes=-10", 200), Some((190, 199)));
+    }
 }

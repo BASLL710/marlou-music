@@ -42,7 +42,7 @@
           <i class="nav-ic" data-icon="folder"></i><span>音乐库</span><i class="sidebar-chevron" data-icon="chevronDown" data-size="14"></i>
         </button>
         <div class="sidebar-panel" id="libraryPanel" hidden>
-          <div class="lib-folder" id="libFolder">未选择文件夹</div>
+          <div class="lib-folder" id="libFolder" role="status">未选择文件夹</div>
           <button class="nav-item library-action" id="pickFolderBtn" type="button">
             <i class="nav-ic" data-icon="folder"></i><span>选择文件夹</span>
           </button>
@@ -59,10 +59,10 @@
           <div class="online-lyrics-note" id="onlineLyricsNote">只发送歌名和艺人名，音乐文件不会上传</div>
           <div class="desktop-only">
             <label class="online-lyrics-toggle">
-              <input type="checkbox" id="onlineArtistImagesToggle" checked aria-describedby="onlineArtistImagesNote">
+              <input type="checkbox" id="onlineArtistImagesToggle" aria-describedby="onlineArtistImagesNote">
               <span>在线歌手头像</span>
             </label>
-            <div class="online-lyrics-note" id="onlineArtistImagesNote">只发送歌手名，图片来自网易云音乐</div>
+            <div class="online-lyrics-note" id="onlineArtistImagesNote">开启后向网易云音乐查询歌手名，不发送音乐文件</div>
           </div>
         </div>
 
@@ -103,6 +103,7 @@
               <button class="toggle-btn" data-audio-mode="exclusive">开启</button>
             </div>
             <div class="online-lyrics-note">WASAPI 独占输出，绕过系统混音；暂停时自动释放设备</div>
+            <div class="online-lyrics-note" id="audioModeStatus" role="status"></div>
           </div>
         </div>
       </div>
@@ -264,6 +265,6 @@
   <script src="js/demo.js?v=3"></script>
   <script src="js/sketch-core.js?v=16"></script>
   <script src="js/sketch.js?v=16"></script>
-  <script src="js/app.js?v=86"></script>
+  <script src="js/app.js?v=87"></script>
 </body>
 </html>

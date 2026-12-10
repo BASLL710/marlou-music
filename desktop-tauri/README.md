@@ -1,6 +1,6 @@
 # 吗喽音乐 · Tauri 版
 
-用系统自带的 WebView2 替代 Electron，安装包约 2.7MB。APE/DSD 用 BASS + 插件解码，不依赖 ffmpeg。
+用系统自带的 WebView2 替代 Electron，安装包大小以 CI 构建产物为准。APE/DSD 用 BASS + 插件解码，不依赖 ffmpeg。
 
 ## 结构
 
@@ -24,15 +24,16 @@ desktop-tauri/
 
 ```
 cd desktop-tauri/src-tauri
-cargo tauri dev
+npx --yes @tauri-apps/cli@2.13.0 dev --host 127.0.0.1
 ```
 
-首次需要：Rust 工具链、VS 生成工具（C++）、`cargo install tauri-cli --version "^2"`。
+首次需要：Rustup（本目录固定 Rust 1.95.0）、VS 生成工具（C++）、Node.js 22。
 
 ## 打包
 
 ```
-cargo tauri build
+cargo test --locked
+npx --yes @tauri-apps/cli@2.13.0 build --bundles nsis -- --locked
 ```
 
 产物在 `src-tauri/target/release/bundle/nsis/`。
@@ -54,4 +55,4 @@ cargo tauri build
 
 ## 授权提醒
 
-BASS 个人使用免费；商业分发需要向 un4seen 购买授权。
+见 [第三方组件与联网功能](THIRD_PARTY.md)。

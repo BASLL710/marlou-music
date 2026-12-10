@@ -1,0 +1,48 @@
+name: Windows desktop checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-test:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      TAURI_CLI_VERSION: '2.13.0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: JavaScript syntax and regression tests
+        shell: pwsh
+        run: |
+          foreach ($file in (Get-ChildItem music-player/js -Filter '*.js')) {
+            node --check $file.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $files = @(Get-ChildItem music-player/tests -Filter '*.test.cjs' | ForEach-Object FullName)
+          if ($files.Length -eq 0) { throw 'No desktop frontend regression tests found' }
+          node --test @files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Rust version and unit tests (locked)
+        shell: pwsh
+        working-directory: desktop-tauri/src-tauri
+        run: |
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows NSIS installer (locked)
+        shell: pwsh
+        working-directory: desktop-tauri/src-tauri
+        run: |
+          npx --yes "@tauri-apps/cli@$env:TAURI_CLI_VERSION" build --bundles nsis -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Get-ChildItem 'target/release/bundle/nsis' -Filter '*.exe' -File -ErrorAction SilentlyContinue)) {
+            throw 'Windows NSIS installer was not produced'
+          }
