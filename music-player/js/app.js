@@ -1010,11 +1010,14 @@ function paintCover(el, url, title) {
   }
 }
 
-function coverHTML(url, title, extraClass = '') {
+function coverHTML(url, title, extraClass = '', eager = false) {
   if (url) {
-    const sized = thumbUrlFor(url, extraClass.includes('detail-cover') ? 800 : 400);
+    const isDetail = extraClass.includes('detail-cover');
+    const px = isDetail ? 800 : 320;
+    const sized = thumbUrlFor(url, px);
     const cors = /^https?:\/\//i.test(sized) ? ' crossorigin="anonymous"' : '';
-    return `<div class="cover ${extraClass}"><img class="cover-img" src="${esc(sized)}"${cors} loading="lazy" decoding="async" alt=""></div>`;
+    const lazyAttr = (eager || isDetail) ? '' : ' loading="lazy"';
+    return `<div class="cover ${extraClass}"><img class="cover-img" src="${esc(sized)}" width="${px}" height="${px}"${cors}${lazyAttr} decoding="async" alt=""></div>`;
   }
   return `<div class="cover ph ${extraClass}" style="--h:${hueFor(title || '')}"><span>${esc((title || '?').trim().charAt(0))}</span></div>`;
 }
@@ -1094,10 +1097,12 @@ function renderEmpty() {
 
 function albumCardHTML(album, index = 0) {
   const meta = `${album.year ? `${esc(album.year)} · ` : ''}${album.tracks.length} 首`;
+  const animAttr = index < 16 ? `style="--i:${Math.min(index, 10)}"` : '';
+  const animClass = index < 16 ? '' : ' no-anim';
   return `
-    <article class="album-card" data-album="${esc(album.key)}" style="--i:${Math.min(index, 10)}">
+    <article class="album-card${animClass}" data-album="${esc(album.key)}" ${animAttr}>
       <div class="cover-wrap">
-        ${coverHTML(album.coverUrl, album.title)}
+        ${coverHTML(album.coverUrl, album.title, '', index < 24)}
         <button class="play-fab" data-play-album="${esc(album.key)}" title="播放这张专辑">${icon('play', 17)}</button>
       </div>
       <div class="album-title">${esc(album.title)}</div>
@@ -1123,12 +1128,16 @@ function renderArtists() {
   setViewHeading('歌手', `${state.artists.length} 位`);
   state.viewList = [];
 
-  const cards = state.artists.map((artist, index) => `
-    <article class="artist-card" data-artist="${esc(artist.name)}" style="--i:${Math.min(index, 10)}">
+  const cards = state.artists.map((artist, index) => {
+    const animAttr = index < 16 ? `style="--i:${Math.min(index, 10)}"` : '';
+    const animClass = index < 16 ? '' : ' no-anim';
+    return `
+    <article class="artist-card${animClass}" data-artist="${esc(artist.name)}" ${animAttr}>
       ${artistAvatarHTML(artist)}
       <div class="artist-name">${esc(artist.name)}</div>
       <div class="artist-sub">${artist.albumCount} 张专辑 · ${artist.tracks.length} 首歌</div>
-    </article>`).join('');
+    </article>`;
+  }).join('');
 
   refs.content.innerHTML = `<div class="artist-grid">${cards}</div>`;
   loadArtistImages();
@@ -1820,7 +1829,7 @@ function updateNowPlaying(track) {
   }
 
   if (track.coverUrl) {
-    const bgUrl = thumbUrlFor(track.coverUrl, 400);
+    const bgUrl = thumbUrlFor(track.coverUrl, 320);
     preloadCover(thumbUrlFor(track.coverUrl, 800));
     setNpBackground(`url("${bgUrl}")`);
   } else {
@@ -2648,7 +2657,7 @@ async function fillPipSketches(albums, arts) {
     }
 
     try {
-      const url = await sketchCover(thumbUrlFor(album.coverUrl, 400));
+      const url = await sketchCover(thumbUrlFor(album.coverUrl, 320));
       if (!holder.isConnected) continue;
       if (!url) {
         placeholder();
@@ -2860,7 +2869,7 @@ function setupMediaSession(track) {
       artist: artistNameOf(track),
       album: track.album || '',
       artwork: track.coverUrl
-        ? [{ src: thumbUrlFor(track.coverUrl, 400), sizes: '400x400', type: 'image/jpeg' }]
+        ? [{ src: thumbUrlFor(track.coverUrl, 320), sizes: '320x320', type: 'image/jpeg' }]
         : []
     });
   } catch (_) { /* ignore */ }
@@ -2939,27 +2948,56 @@ async function rescanNative() {
   }
 }
 
-/* 预加载首屏少量缩略图，避免和滚动时的图片解码争抢资源 */
+let mainIsScrolling = false;
+let preloadCoversToken = 0;
+
+/* 空闲分批预解码专辑缩略图（滚动途中自动礼让）：滑下去时图片早已解码完毕，零卡顿 */
 function preloadLibraryCovers() {
+  const token = ++preloadCoversToken;
   const seen = new Set();
   const urls = [];
-  state.albums.slice(0, 12).forEach((album) => {
-    if (album.coverUrl) urls.push(thumbUrlFor(album.coverUrl, 400));
+  state.albums.slice(0, 180).forEach((album) => {
+    if (!album.coverUrl) return;
+    const u = thumbUrlFor(album.coverUrl, 320);
+    if (u && !seen.has(u)) {
+      seen.add(u);
+      urls.push(u);
+    }
   });
+  if (!urls.length) return;
 
-  const run = () => {
-    urls.forEach((url) => {
-      if (!url || seen.has(url)) return;
-      seen.add(url);
+  let cursor = 0;
+  const scheduleNext = (delay = 80) => {
+    if (token !== preloadCoversToken || cursor >= urls.length) return;
+    if (typeof requestIdleCallback === 'function') {
+      requestIdleCallback(step, { timeout: 800 });
+    } else {
+      setTimeout(step, delay);
+    }
+  };
+
+  const step = () => {
+    if (token !== preloadCoversToken || cursor >= urls.length) return;
+    if (mainIsScrolling || document.hidden) {
+      setTimeout(() => scheduleNext(160), 180);
+      return;
+    }
+    const batch = urls.slice(cursor, cursor + 6);
+    cursor += batch.length;
+    Promise.all(batch.map((url) => new Promise((resolve) => {
       const img = new Image();
       if (/^https?:\/\//i.test(url)) img.crossOrigin = 'anonymous';
       img.decoding = 'async';
+      img.onload = () => {
+        if (typeof img.decode === 'function') img.decode().catch(() => {}).finally(resolve);
+        else resolve();
+      };
+      img.onerror = () => resolve();
       img.src = url;
-    });
+    }))).then(() => scheduleNext(40));
   };
 
-  if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 1200 });
-  else setTimeout(run, 200);
+  scheduleNext(120);
 }
 
 function applyNativeLibrary(root, nativeTracks, { silent = false, fromCache = false } = {}) {
@@ -4905,7 +4943,18 @@ function bindUI() {
   });
 
   let topbarScrolled = false;
+  let scrollIdleTimer = 0;
   refs.main.addEventListener('scroll', () => {
+    if (!mainIsScrolling) {
+      mainIsScrolling = true;
+      refs.main.classList.add('is-scrolling');
+    }
+    clearTimeout(scrollIdleTimer);
+    scrollIdleTimer = setTimeout(() => {
+      mainIsScrolling = false;
+      refs.main.classList.remove('is-scrolling');
+    }, 120);
+
     const scrolled = refs.main.scrollTop > 6;
     if (scrolled !== topbarScrolled) {
       topbarScrolled = scrolled;

@@ -87,22 +87,12 @@ html, body { height: 100%; }
 body {
   margin: 0;
   color: var(--text);
-  background: radial-gradient(1200px 760px at 18% -14%, rgba(150, 140, 118, 0.05), transparent 62%), var(--bg);
+  background: var(--bg);
   font-family: var(--font);
   font-size: 14px;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
-}
-
-body::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  opacity: 0.5;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.04'/%3E%3C/svg%3E");
 }
 
 #app { position: relative; z-index: 1; }
@@ -206,8 +196,9 @@ input { font: inherit; }
   box-shadow: 0 1px 2px rgba(38, 37, 33, 0.05), 0 6px 16px -10px rgba(38, 37, 33, 0.22), inset 0 0 0 1px rgba(38, 37, 33, 0.05);
   opacity: 0;
   pointer-events: none;
-  view-transition-name: nav-pill;
 }
+
+html.vt-nav .nav-pill { view-transition-name: nav-pill; }
 
 .nav-pill.ready { transition: transform 0.5s var(--ease), height 0.5s var(--ease), opacity 0.3s; }
 .nav-pill.show { opacity: 1; }
@@ -431,7 +422,15 @@ html:not(.desktop) .desktop-only { display: none; }
 
 /* ---------- main ---------- */
 
-.main { grid-row: 1; overflow-x: hidden; overflow-y: auto; min-height: 0; }
+.main {
+  grid-row: 1;
+  overflow-x: hidden;
+  overflow-y: auto;
+  min-height: 0;
+  /* 不透明背景色激活 Chromium 合成线程快速不透明滚动（Opaque Fast Scroll），实现 1:1 零延迟跟手滑动 */
+  background-color: var(--bg);
+  overscroll-behavior-y: contain;
+}
 
 .topbar {
   position: sticky;
@@ -505,8 +504,13 @@ html:not(.desktop) .desktop-only { display: none; }
   cursor: pointer;
   min-width: 0;
   contain: layout style;
-  animation: rise 0.5s var(--ease) backwards;
-  animation-delay: calc(var(--i, 0) * 24ms);
+  animation: rise 0.42s var(--ease) backwards;
+  animation-delay: calc(var(--i, 0) * 20ms);
+}
+
+.album-card.no-anim,
+.artist-card.no-anim {
+  animation: none;
 }
 
 .cover-img {
@@ -522,8 +526,9 @@ html:not(.desktop) .desktop-only { display: none; }
   position: relative;
   border-radius: 6px;
   overflow: hidden;
-  box-shadow: 0 1px 2px rgba(38, 37, 33, 0.05), 0 16px 36px -24px rgba(38, 37, 33, 0.32);
-  transition: transform 0.32s var(--ease-spring), box-shadow 0.32s var(--ease-smooth);
+  contain: layout paint style;
+  box-shadow: 0 1px 2px rgba(38, 37, 33, 0.05), 0 10px 22px -14px rgba(38, 37, 33, 0.28);
+  transition: transform 0.24s var(--ease);
 }
 
 .cover-wrap::after {
@@ -537,7 +542,7 @@ html:not(.desktop) .desktop-only { display: none; }
 
 .cover-wrap .cover {
   aspect-ratio: 1;
-  transition: transform 1s var(--ease-smooth), filter 0.6s;
+  transition: transform 0.28s var(--ease-smooth);
 }
 
 .album-card.is-playing .cover-wrap::before {
@@ -556,13 +561,13 @@ html:not(.desktop) .desktop-only { display: none; }
   50% { opacity: 0.8; }
 }
 
-.album-card:hover .cover-wrap {
+/* 滚动途中不触发悬浮放大与阴影重绘，停下后立即响应，彻底消除滑过卡片时的掉帧 */
+.main:not(.is-scrolling) .album-card:hover .cover-wrap {
   transform: translateY(-3px);
-  box-shadow: 0 2px 4px rgba(38, 37, 33, 0.06), 0 28px 54px -26px rgba(38, 37, 33, 0.42);
 }
 
-.album-card:hover .cover-wrap .cover { transform: scale(1.03); }
-.album-card:active .cover-wrap { transform: translateY(-1px) scale(0.99); transition-duration: 0.12s; }
+.main:not(.is-scrolling) .album-card:hover .cover-wrap .cover { transform: scale(1.025); }
+.album-card:active .cover-wrap { transform: translateY(-1px) scale(0.99); transition-duration: 0.1s; }
 
 .play-fab {
   position: absolute;
@@ -576,14 +581,14 @@ html:not(.desktop) .desktop-only { display: none; }
   border-radius: 50%;
   background: rgba(var(--panel-rgb), 0.96);
   color: var(--accent-deep);
-  box-shadow: 0 8px 20px -8px rgba(38, 37, 33, 0.42);
+  box-shadow: 0 6px 16px -6px rgba(38, 37, 33, 0.38);
   opacity: 0;
   transform: translateY(6px) scale(0.86);
-  transition: opacity 0.3s, transform 0.5s var(--ease-spring), background 0.2s, color 0.2s;
+  transition: opacity 0.22s, transform 0.32s var(--ease-spring), background 0.18s, color 0.18s;
 }
 
 .play-fab svg { width: 16px; height: 16px; margin-left: 2px; }
-.album-card:hover .play-fab { opacity: 1; transform: none; }
+.main:not(.is-scrolling) .album-card:hover .play-fab { opacity: 1; transform: none; }
 .play-fab:hover { background: var(--accent); color: var(--cream); transform: scale(1.08); }
 .play-fab:active { transform: scale(0.92); transition-duration: 0.08s; }
 
@@ -645,7 +650,7 @@ html:not(.desktop) .desktop-only { display: none; }
   background-position: center;
   background-color: #e8e3d8;
   box-shadow: 0 1px 2px rgba(38, 37, 33, 0.05), inset 0 0 0 1px rgba(38, 37, 33, 0.08);
-  transition: transform 0.32s var(--ease-spring), box-shadow 0.32s;
+  transition: transform 0.24s var(--ease);
 }
 
 .artist-avatar.ph {
@@ -662,9 +667,8 @@ html:not(.desktop) .desktop-only { display: none; }
   user-select: none;
 }
 
-.artist-card:hover .artist-avatar {
+.main:not(.is-scrolling) .artist-card:hover .artist-avatar {
   transform: translateY(-3px) scale(1.02);
-  box-shadow: 0 20px 36px -22px rgba(38, 37, 33, 0.38), inset 0 0 0 1px rgba(38, 37, 33, 0.1);
 }
 
 .artist-name {

@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
 use image::imageops::FilterType;
@@ -16,8 +16,14 @@ use crate::bass;
 use crate::scan;
 
 static COVERS_DIR: OnceLock<PathBuf> = OnceLock::new();
+static THUMBS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static ALLOWED_ROOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static PCM_INFO_CACHE: OnceLock<Mutex<HashMap<String, (u32, u16)>>> = OnceLock::new();
+static THUMB_MEM_CACHE: OnceLock<Mutex<HashMap<String, Arc<(&'static str, Vec<u8>)>>>> = OnceLock::new();
+
+fn thumb_mem_cache() -> &'static Mutex<HashMap<String, Arc<(&'static str, Vec<u8>)>>> {
+    THUMB_MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn pcm_info_cache() -> &'static Mutex<HashMap<String, (u32, u16)>> {
     PCM_INFO_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -35,6 +41,9 @@ pub fn set_allowed_root(dir: PathBuf) {
 }
 
 pub fn set_covers_dir(dir: PathBuf) {
+    let thumbs = dir.join("thumbs");
+    let _ = fs::create_dir_all(&thumbs);
+    let _ = THUMBS_DIR.set(thumbs);
     let _ = COVERS_DIR.set(dir);
 }
 
@@ -248,8 +257,7 @@ fn parse_thumb_width(url: &str) -> Option<u32> {
 }
 
 fn thumb_cache_path(source: &Path, width: u32) -> Option<PathBuf> {
-    let dir = COVERS_DIR.get()?.join("thumbs");
-    let _ = fs::create_dir_all(&dir);
+    let dir = THUMBS_DIR.get()?;
     let meta = fs::metadata(source).ok()?;
     let mtime = meta
         .modified()
@@ -307,49 +315,63 @@ impl Drop for ResizeGuard {
     }
 }
 
-/* 生成或读取封面缩略图：并发限流（最多 4 路同时缩放）+ 同图去重，避免新曲库首次滚动 CPU 瞬间拉满 */
+fn respond_cached_thumb(request: Request, mime: &'static str, bytes: &[u8]) -> io::Result<()> {
+    let len = bytes.len();
+    let mut headers = vec![
+        Header::from_bytes(&b"Content-Type"[..], mime.as_bytes()).unwrap(),
+        Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
+    ];
+    append_cors_headers(&request, &mut headers);
+    request.respond(Response::new(
+        StatusCode(200),
+        headers,
+        io::Cursor::new(bytes.to_vec()),
+        Some(len),
+        None,
+    ))
+}
+
+fn put_thumb_mem(key: String, mime: &'static str, data: Vec<u8>) -> Arc<(&'static str, Vec<u8>)> {
+    let entry = Arc::new((mime, data));
+    if let Ok(mut map) = thumb_mem_cache().lock() {
+        if map.len() >= 320 {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(&entry));
+    }
+    entry
+}
+
+/* 生成或读取封面缩略图：内存热缓存 + 并发限流（最多 4 路同时缩放）+ 同图去重，滚动零磁盘 I/O */
 fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Result<()> {
+    let mem_key = format!("{}|{width}", source.to_string_lossy());
+    if let Some(hit) = thumb_mem_cache().lock().ok().and_then(|m| m.get(&mem_key).cloned()) {
+        return respond_cached_thumb(request, hit.0, &hit.1);
+    }
+
     let cache_path = thumb_cache_path(source, width);
     if let Some(ref cp) = cache_path {
         if let Ok(cached) = fs::read(cp) {
-            let len = cached.len();
-            let mut headers = vec![
-                Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap(),
-                Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
-            ];
-            append_cors_headers(&request, &mut headers);
-            return request.respond(Response::new(
-                StatusCode(200),
-                headers,
-                io::Cursor::new(cached),
-                Some(len),
-                None,
-            ));
+            let entry = put_thumb_mem(mem_key, "image/jpeg", cached);
+            return respond_cached_thumb(request, entry.0, &entry.1);
         }
     }
 
     let limit_key = cache_path
         .as_ref()
         .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| format!("{}:{width}", source.to_string_lossy()));
+        .unwrap_or_else(|| mem_key.clone());
     let _permit = ResizeLimiter::global().acquire(&limit_key);
+
+    if let Some(hit) = thumb_mem_cache().lock().ok().and_then(|m| m.get(&mem_key).cloned()) {
+        return respond_cached_thumb(request, hit.0, &hit.1);
+    }
 
     // 等锁期间可能已被并发请求生成好，再查一次缓存直接返回
     if let Some(ref cp) = cache_path {
         if let Ok(cached) = fs::read(cp) {
-            let len = cached.len();
-            let mut headers = vec![
-                Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap(),
-                Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
-            ];
-            append_cors_headers(&request, &mut headers);
-            return request.respond(Response::new(
-                StatusCode(200),
-                headers,
-                io::Cursor::new(cached),
-                Some(len),
-                None,
-            ));
+            let entry = put_thumb_mem(mem_key, "image/jpeg", cached);
+            return respond_cached_thumb(request, entry.0, &entry.1);
         }
     }
 
@@ -360,19 +382,9 @@ fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Resul
 
     // 已经很小的图直接返回，省去解码重编码
     if raw.len() <= 120 * 1024 {
-        let len = raw.len();
-        let mut headers = vec![
-            Header::from_bytes(&b"Content-Type"[..], mime_for(source).as_bytes()).unwrap(),
-            Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
-        ];
-        append_cors_headers(&request, &mut headers);
-        return request.respond(Response::new(
-            StatusCode(200),
-            headers,
-            io::Cursor::new(raw),
-            Some(len),
-            None,
-        ));
+        let mime = mime_for(source);
+        let entry = put_thumb_mem(mem_key, mime, raw);
+        return respond_cached_thumb(request, entry.0, &entry.1);
     }
 
     let resized_bytes = image::load_from_memory(&raw).ok().and_then(|img| {
@@ -381,9 +393,9 @@ fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Resul
         } else {
             img
         };
-        let mut out = Vec::with_capacity(32 * 1024);
+        let mut out = Vec::with_capacity(28 * 1024);
         let rgb = thumb.to_rgb8();
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 84);
         enc.encode_image(&rgb).ok()?;
         Some(out)
     });
@@ -392,19 +404,8 @@ fn serve_resized_image(request: Request, source: &Path, width: u32) -> io::Resul
         if let Some(ref cp) = cache_path {
             let _ = scan::write_file_atomic(cp, &bytes);
         }
-        let len = bytes.len();
-        let mut headers = vec![
-            Header::from_bytes(&b"Content-Type"[..], &b"image/jpeg"[..]).unwrap(),
-            Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=604800, immutable"[..]).unwrap(),
-        ];
-        append_cors_headers(&request, &mut headers);
-        return request.respond(Response::new(
-            StatusCode(200),
-            headers,
-            io::Cursor::new(bytes),
-            Some(len),
-            None,
-        ));
+        let entry = put_thumb_mem(mem_key, "image/jpeg", bytes);
+        return respond_cached_thumb(request, entry.0, &entry.1);
     }
 
     // 解码失败兜底返回原图
